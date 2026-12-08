@@ -411,10 +411,7 @@ impl StreamCapture {
         }))
     }
 
-    fn snapshot(
-        capture: &std::sync::Arc<std::sync::Mutex<Self>>,
-        max: usize,
-    ) -> (Vec<u8>, bool) {
+    fn snapshot(capture: &std::sync::Arc<std::sync::Mutex<Self>>, max: usize) -> (Vec<u8>, bool) {
         match capture.lock() {
             Ok(state) => (state.kept.clone(), state.total > max),
             Err(_) => (Vec::new(), false),

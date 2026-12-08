@@ -1156,9 +1156,16 @@ fn device_is_emulator(
         .map(|value| value.to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(" ");
-    ["ranchu", "goldfish", "qemu", "cuttlefish", "sdk_gphone", "emulator"]
-        .iter()
-        .any(|marker| hardware.contains(marker))
+    [
+        "ranchu",
+        "goldfish",
+        "qemu",
+        "cuttlefish",
+        "sdk_gphone",
+        "emulator",
+    ]
+    .iter()
+    .any(|marker| hardware.contains(marker))
 }
 
 fn parse_screen_on(output: &str) -> Option<bool> {

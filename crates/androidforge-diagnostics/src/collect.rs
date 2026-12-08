@@ -334,6 +334,7 @@ pub async fn capture_failure_bundle(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn capture_failure_bundle_with_profile(
     adb: &AdbClient,
     ui: Option<&UiManager>,

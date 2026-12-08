@@ -93,8 +93,14 @@ fn parse_instrumentation_counts(text: &str) -> InstrumentationCounts {
 /// extras are ignored by some runner versions, silently running the whole
 /// class.
 fn instrumentation_extras_args(extras: &[(String, String)]) -> Vec<String> {
-    let class = extras.iter().find(|(key, _)| key == "class").map(|(_, value)| value.clone());
-    let method = extras.iter().find(|(key, _)| key == "method").map(|(_, value)| value.clone());
+    let class = extras
+        .iter()
+        .find(|(key, _)| key == "class")
+        .map(|(_, value)| value.clone());
+    let method = extras
+        .iter()
+        .find(|(key, _)| key == "method")
+        .map(|(_, value)| value.clone());
     let mut args = Vec::new();
     let mut emitted_class = false;
     let mut emitted_method = false;
@@ -190,11 +196,8 @@ pub async fn run_instrumentation(
         || lower.contains("process crashed")
         || lower.contains("instrumentation failed");
     let counts = parse_instrumentation_counts(&text);
-    let success = output.success
-        && !output.timed_out
-        && !failed
-        && counts.failed == 0
-        && counts.errors == 0;
+    let success =
+        output.success && !output.timed_out && !failed && counts.failed == 0 && counts.errors == 0;
     let result = InstrumentationResult {
         success,
         package: package.to_string(),
@@ -213,9 +216,15 @@ pub async fn run_instrumentation(
         warnings: if success {
             Vec::new()
         } else if output.timed_out {
-            vec![format!("Instrumentation timed out after {}ms; partial output is preserved.", timeout.as_millis())]
+            vec![format!(
+                "Instrumentation timed out after {}ms; partial output is preserved.",
+                timeout.as_millis()
+            )]
         } else {
-            vec!["Instrumentation output indicates test failure; the complete output is preserved.".to_string()]
+            vec![
+                "Instrumentation output indicates test failure; the complete output is preserved."
+                    .to_string(),
+            ]
         },
     };
     let _ = trace;
@@ -261,7 +270,10 @@ pub async fn run_instrumentation(
         if let Some(foreground) = foreground {
             error = error
                 .with_context_string("foreground_package", foreground.package.clone())
-                .with_context_string("foreground_activity", foreground.activity.clone().unwrap_or_default());
+                .with_context_string(
+                    "foreground_activity",
+                    foreground.activity.clone().unwrap_or_default(),
+                );
         }
         run.finish_step_failure(step, &error, result.artifacts.clone())?;
         Err(error)
@@ -278,7 +290,9 @@ pub async fn run_instrumentation(
         .with_context("failing_tests", serde_json::json!(result.failing_tests))
         .with_context_string("output", text.chars().take(6000).collect::<String>())
         .with_artifacts(artifacts)
-        .with_suggestion("Import the JUnit XML into the same run with androidforge report import junit.")
+        .with_suggestion(
+            "Import the JUnit XML into the same run with androidforge report import junit.",
+        )
         .session(session.id.clone());
         run.finish_step_failure(step, &error, result.artifacts.clone())?;
         Err(error)
@@ -297,12 +311,20 @@ mod tests {
         ];
         assert_eq!(
             instrumentation_extras_args(&extras),
-            vec!["-e".to_string(), "class".to_string(), "com.example.UiTest#timerPresets".to_string()]
+            vec![
+                "-e".to_string(),
+                "class".to_string(),
+                "com.example.UiTest#timerPresets".to_string()
+            ]
         );
         let class_only = vec![("class".to_string(), "com.example.UiTest".to_string())];
         assert_eq!(
             instrumentation_extras_args(&class_only),
-            vec!["-e".to_string(), "class".to_string(), "com.example.UiTest".to_string()]
+            vec![
+                "-e".to_string(),
+                "class".to_string(),
+                "com.example.UiTest".to_string()
+            ]
         );
     }
 

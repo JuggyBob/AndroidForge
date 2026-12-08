@@ -677,9 +677,7 @@ fn classify_remote_identity(
         // process can be named screenrecord. Without cmdline evidence the
         // identity is unknown and the caller must skip the signal. A
         // positively different name is a mismatch.
-        Some(name)
-            if name == "screenrecord" || name.rsplit('/').next() == Some("screenrecord") =>
-        {
+        Some(name) if name == "screenrecord" || name.rsplit('/').next() == Some("screenrecord") => {
             RemoteIdentity::Unknown
         }
         Some(_) => RemoteIdentity::Mismatch,

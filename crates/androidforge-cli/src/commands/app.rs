@@ -893,7 +893,10 @@ async fn watch_oem_install_confirmation_during_install(
                     OemDialogDecision::Confirm(index) => {
                         let tapped = async {
                             let button = snapshot.buttons.get(index)?.clone();
-                            let node = hierarchy.nodes.iter().find(|node| node.path == button.path)?;
+                            let node = hierarchy
+                                .nodes
+                                .iter()
+                                .find(|node| node.path == button.path)?;
                             let expected = NodeExpectation::from_node(node);
                             let tap = ui.tap_expected(&serial, &expected).await.ok()?;
                             Some(OemConfirmationResult::confirmed(
@@ -970,7 +973,8 @@ pub(crate) async fn install_with_confirmation(
     let error = match first {
         Ok(mut success) => {
             if let Some(confirmation) = &watched_tap {
-                let metadata = serde_json::to_value(confirmation).unwrap_or(serde_json::Value::Null);
+                let metadata =
+                    serde_json::to_value(confirmation).unwrap_or(serde_json::Value::Null);
                 if let Some(object) = success.result.as_object_mut() {
                     object.insert("oem_confirmation".to_string(), metadata);
                 }
@@ -1601,7 +1605,7 @@ fn matching_confirm_buttons(
         .enumerate()
         .filter(|(_, button)| {
             let label = button.label.to_lowercase();
-            !is_denial(&label) && needles.iter().any(|needle| label == *needle)
+            !is_denial(&label) && needles.contains(&label)
         })
         .map(|(index, _)| index)
         .collect();
@@ -1614,10 +1618,7 @@ fn matching_confirm_buttons(
         .enumerate()
         .filter(|(_, button)| {
             let label = button.label.to_lowercase();
-            !is_denial(&label)
-                && needles
-                    .iter()
-                    .any(|needle| label.contains(needle.as_str()))
+            !is_denial(&label) && needles.iter().any(|needle| label.contains(needle.as_str()))
         })
         .map(|(index, _)| index)
         .collect()

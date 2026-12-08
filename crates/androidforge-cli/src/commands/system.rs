@@ -88,11 +88,9 @@ pub async fn notifications(
             };
             let mut value = serde_json::to_value(&list)?;
             crate::commands::diagnostics::redact_json_strings(&mut value, &redactor);
-            Ok(
-                success("notifications.list", value, human)
-                    .with_optional_session(session.map(|session| session.id.clone()))
-                    .with_device(device.serial.clone()),
-            )
+            Ok(success("notifications.list", value, human)
+                .with_optional_session(session.map(|session| session.id.clone()))
+                .with_device(device.serial.clone()))
         }
         NotificationsCommand::Wait(args) | NotificationsCommand::Assert(args) => {
             wait_notifications(
@@ -113,7 +111,9 @@ pub async fn notifications(
             Ok(success(
                 "notifications.channels",
                 value,
-                ctx.redactor().redact(&serde_json::to_string_pretty(&channels).unwrap_or_default()) + "\n",
+                ctx.redactor()
+                    .redact(&serde_json::to_string_pretty(&channels).unwrap_or_default())
+                    + "\n",
             )
             .with_optional_session(session.map(|session| session.id.clone()))
             .with_device(device.serial.clone()))
@@ -189,24 +189,18 @@ async fn wait_notifications(
         format!(
             "Observed notification after {} attempt(s): {:?}\n",
             result.attempts,
-            result
-                .notification
-                .as_ref()
-                .map(|notification| {
-                    notification
-                        .title
-                        .clone()
-                        .or(notification.text.clone())
-                        .map(|text| redactor.redact(&text))
-                })
+            result.notification.as_ref().map(|notification| {
+                notification
+                    .title
+                    .clone()
+                    .or(notification.text.clone())
+                    .map(|text| redactor.redact(&text))
+            })
         )
     };
     let mut value = serde_json::to_value(&result)?;
     crate::commands::diagnostics::redact_json_strings(&mut value, &redactor);
-    Ok(
-        success("notifications.wait", value, human)
-            .with_device(device.serial.clone()),
-    )
+    Ok(success("notifications.wait", value, human).with_device(device.serial.clone()))
 }
 
 pub async fn jobs(ctx: &CliContext, command: &JobsCommand) -> Result<CommandSuccess> {

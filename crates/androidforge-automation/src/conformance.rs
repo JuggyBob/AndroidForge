@@ -133,7 +133,14 @@ pub async fn run_conformance(
         options.confirmed = confirmed;
         options.trace = trace;
         match run_fixture_with_data_policy(
-            config, session, app, ui, paths, run, &options, allow_data_mutation,
+            config,
+            session,
+            app,
+            ui,
+            paths,
+            run,
+            &options,
+            allow_data_mutation,
         )
         .await
         {
@@ -221,7 +228,14 @@ pub async fn run_conformance(
                 options.confirmed = confirmed;
                 options.trace = trace;
                 let result = run_fixture_with_data_policy(
-                    config, session, app, ui, paths, run, &options, allow_data_mutation,
+                    config,
+                    session,
+                    app,
+                    ui,
+                    paths,
+                    run,
+                    &options,
+                    allow_data_mutation,
                 )
                 .await?;
                 (

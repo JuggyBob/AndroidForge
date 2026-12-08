@@ -531,9 +531,18 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                     |_run| async {
                         let ui = ctx.ui_manager()?;
                         if args.fast {
-                            let result = tap_or_ocr(ctx, &ui, &serial, &selector, args.selector.ocr_fallback, args.allow_non_clickable)
-                                .await
-                                .map_err(|error| error.with_context("fast_path", serde_json::json!(true)))?;
+                            let result = tap_or_ocr(
+                                ctx,
+                                &ui,
+                                &serial,
+                                &selector,
+                                args.selector.ocr_fallback,
+                                args.allow_non_clickable,
+                            )
+                            .await
+                            .map_err(|error| {
+                                error.with_context("fast_path", serde_json::json!(true))
+                            })?;
                             let mut action = serde_json::to_value(&result)?;
                             if let Some(object) = action.as_object_mut() {
                                 object.insert("fast".to_string(), serde_json::json!(true));
@@ -541,7 +550,10 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                             return Ok(success(
                                 "ui.tap",
                                 action,
-                                format!("Tapped at ({}, {}) (fast path)\n", result.tap_x, result.tap_y),
+                                format!(
+                                    "Tapped at ({}, {}) (fast path)\n",
+                                    result.tap_x, result.tap_y
+                                ),
                             )
                             .with_optional_session(session_id(session.as_ref()))
                             .with_device(serial.clone()));
@@ -694,16 +706,21 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                         }
                         let before_frame =
                             capture_named(ctx, &serial, args.capture_before.as_ref()).await?;
-                        let verify_effect =
-                            args.fail_on_no_change || args.expect_effect.is_some();
+                        let verify_effect = args.fail_on_no_change || args.expect_effect.is_some();
                         let before_state = if verify_effect {
                             tap_effect_state(&ui, &serial).await
                         } else {
                             (None, Vec::new())
                         };
-                        let result =
-                            tap_or_ocr(ctx, &ui, &serial, &selector, args.selector.ocr_fallback, args.allow_non_clickable)
-                                .await?;
+                        let result = tap_or_ocr(
+                            ctx,
+                            &ui,
+                            &serial,
+                            &selector,
+                            args.selector.ocr_fallback,
+                            args.allow_non_clickable,
+                        )
+                        .await?;
                         if verify_effect {
                             tokio::time::sleep(Duration::from_millis(300)).await;
                         }
@@ -1557,8 +1574,12 @@ fn validate_tap_effect_args(args: &crate::cli::UiTapArgs) -> Result<()> {
         match effect.as_str() {
             "any" | "navigated" | "content_changed" | "dialog_appeared" | "no_change" => {}
             other => {
-                return Err(ForgeError::invalid_argument(format!("unsupported --expect-effect '{other}'"))
-                    .with_suggestion("Use any, navigated, content_changed, dialog_appeared or no_change."));
+                return Err(ForgeError::invalid_argument(format!(
+                    "unsupported --expect-effect '{other}'"
+                ))
+                .with_suggestion(
+                    "Use any, navigated, content_changed, dialog_appeared or no_change.",
+                ));
             }
         }
     }
@@ -1582,7 +1603,11 @@ fn verify_tap_effect(expected: Option<&str>, fail_on_no_change: bool, effect: &s
         "navigated" => matches!(effect, "navigated" | "package_changed"),
         "content_changed" => matches!(
             effect,
-            "content_changed" | "navigated" | "package_changed" | "dialog_appeared" | "dialog_disappeared"
+            "content_changed"
+                | "navigated"
+                | "package_changed"
+                | "dialog_appeared"
+                | "dialog_disappeared"
         ),
         "dialog_appeared" => matches!(
             effect,
@@ -1643,9 +1668,7 @@ fn classify_tap_effect(
     after: &(Option<String>, Vec<String>),
 ) -> &'static str {
     match (&before.0, &after.0) {
-        (Some(before_package), Some(after_package))
-            if before_package != after_package =>
-        {
+        (Some(before_package), Some(after_package)) if before_package != after_package => {
             "navigated"
         }
         _ if before.1 != after.1 => "content_changed",
@@ -2163,14 +2186,18 @@ async fn drag(
                     sleep(Duration::from_millis(args.hold_before_ms)).await;
                 }
                 for step in 1..=steps {
-                    let x = from.0 as i64 + (to.0 as i64 - from.0 as i64) * step as i64 / steps as i64;
-                    let y = from.1 as i64 + (to.1 as i64 - from.1 as i64) * step as i64 / steps as i64;
+                    let x =
+                        from.0 as i64 + (to.0 as i64 - from.0 as i64) * step as i64 / steps as i64;
+                    let y =
+                        from.1 as i64 + (to.1 as i64 - from.1 as i64) * step as i64 / steps as i64;
                     ui.input_motion(&serial, "MOVE", x as i32, y as i32).await?;
                     sleep(step_delay).await;
                 }
                 if let Some(path) = &args.capture_mid {
                     let output = output_path(ctx, path);
-                    match capture_frame(&ctx.adb()?, &serial, &output, Duration::from_secs(15)).await {
+                    match capture_frame(&ctx.adb()?, &serial, &output, Duration::from_secs(15))
+                        .await
+                    {
                         Ok(captured) => frame = Some(captured),
                         Err(error) => {
                             let _ = ui.input_motion(&serial, "UP", to.0, to.1).await;
@@ -2984,9 +3011,7 @@ async fn scroll(
                             .await
                     }
                     None => match gesture_region {
-                        Some(region) => {
-                            ui.scroll_in_region(&serial, &args.direction, region).await
-                        }
+                        Some(region) => ui.scroll_in_region(&serial, &args.direction, region).await,
                         None => ui.scroll(&serial, &args.direction, selector.as_ref()).await,
                     },
                 };
@@ -3044,7 +3069,8 @@ async fn scroll(
                 }
                 None => match gesture_region {
                     Some(region) => {
-                        ui.scroll_in_region(&serial, &args.direction, region).await?
+                        ui.scroll_in_region(&serial, &args.direction, region)
+                            .await?
                     }
                     None => {
                         ui.scroll(&serial, &args.direction, selector.as_ref())
@@ -3111,8 +3137,9 @@ async fn scroll_to(
     // --timeout, allow at least ~20s per requested swipe so the default
     // timeout cannot silently cap --max-swipes at a few attempts.
     let timeout = if args.timeout.is_none() {
-        configured_timeout
-            .max(Duration::from_secs(u64::from(args.max_swipes).saturating_mul(20)))
+        configured_timeout.max(Duration::from_secs(
+            u64::from(args.max_swipes).saturating_mul(20),
+        ))
     } else {
         configured_timeout
     };

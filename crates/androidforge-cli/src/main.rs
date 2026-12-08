@@ -138,7 +138,8 @@ async fn run() -> i32 {
                     .count()
                     == 0
             });
-            let unsupported = cli.stats || cli.fields.is_some() || compact::resolve(&cli).is_compact();
+            let unsupported =
+                cli.stats || cli.fields.is_some() || compact::resolve(&cli).is_compact();
             if fields_empty || unsupported {
                 let error = ForgeError::new(
                     ErrorCode::InvalidArgument,

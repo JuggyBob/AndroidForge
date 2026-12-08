@@ -581,7 +581,8 @@ mod tests {
 
     fn validate_baseline(value: &Value) {
         validate_schema(
-            androidforge_schemas::schema("visual-baseline.schema.json").expect("visual-baseline schema"),
+            androidforge_schemas::schema("visual-baseline.schema.json")
+                .expect("visual-baseline schema"),
             value,
         );
     }

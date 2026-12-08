@@ -472,8 +472,7 @@ impl EmulatorManager {
                     let tail = |path: &Path| {
                         let text = read_log_tail(path, 60);
                         let trimmed = text.trim();
-                        (!trimmed.is_empty())
-                            .then(|| truncate(trimmed, 3000).to_string())
+                        (!trimmed.is_empty()).then(|| truncate(trimmed, 3000).to_string())
                     };
                     (
                         Some(log_path.to_string_lossy().into_owned()),

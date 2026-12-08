@@ -8,8 +8,7 @@ use androidforge_core::model::{Device, DeviceKind, DeviceState};
 use androidforge_core::paths::ForgePaths;
 use androidforge_core::redact::Redactor;
 use androidforge_core::session::{
-    Session, SessionKind, SessionState, check_serial_ownership, owner_of_serial,
-    resolve_session_id,
+    Session, SessionKind, SessionState, check_serial_ownership, owner_of_serial, resolve_session_id,
 };
 use androidforge_core::toolchain::Toolchain;
 use androidforge_core::util::parse_duration;
@@ -537,7 +536,10 @@ fn emulator_process_exited_error(
         }
     }
     if let Some(path) = &stderr_path {
-        error = error.with_context_string("emulator_stderr_log_path", path.to_string_lossy().into_owned());
+        error = error.with_context_string(
+            "emulator_stderr_log_path",
+            path.to_string_lossy().into_owned(),
+        );
         let tail = read_log_tail_lines(path, 40);
         if !tail.is_empty() {
             error = error.with_context_string("emulator_stderr_tail", tail);
@@ -566,7 +568,12 @@ fn check_physical_risk(
     risk: Risk,
     operation: &str,
 ) -> Result<()> {
-    check_physical_mutation_scoped(device, master_allowed || scoped_allowed, operation, Some(risk))
+    check_physical_mutation_scoped(
+        device,
+        master_allowed || scoped_allowed,
+        operation,
+        Some(risk),
+    )
 }
 
 fn check_physical_mutation(device: &Device, allowed: bool, operation: &str) -> Result<()> {
@@ -586,7 +593,12 @@ fn check_physical_mutation_scoped(
         return Ok(());
     }
     let confirm = risk
-        .map(|risk| format!("{} (or --allow-physical-mutation when every physical-device risk is intended)", risk.flag()))
+        .map(|risk| {
+            format!(
+                "{} (or --allow-physical-mutation when every physical-device risk is intended)",
+                risk.flag()
+            )
+        })
         .unwrap_or_else(|| "--allow-physical-mutation".to_string());
     let mut error = ForgeError::new(
         ErrorCode::PhysicalDeviceMutationBlocked,
@@ -658,11 +670,7 @@ mod tests {
         // The scoped flag leads; the superset is mentioned only afterwards.
         assert!(error.message().contains("--allow-physical-install"));
         assert!(error_mentions(&error, "--allow-physical-mutation"));
-        let combined = format!(
-            "{} {}",
-            error.message(),
-            error.body().suggestions.join(" ")
-        );
+        let combined = format!("{} {}", error.message(), error.body().suggestions.join(" "));
         let scoped_at = combined.find("--allow-physical-install").unwrap();
         let master_at = combined.find("--allow-physical-mutation").unwrap();
         assert!(scoped_at < master_at, "scoped flag must lead: {combined}");

@@ -1534,8 +1534,11 @@ async fn stop(ctx: &CliContext, args: &SessionStopArgs) -> Result<CommandSuccess
                 "would_restore_prepared": !args.keep_prepared,
                 "serial": session.serial,
             }),
-            format!("Dry run: would stop the emulator and release session {} (no changes).
-", session.id),
+            format!(
+                "Dry run: would stop the emulator and release session {} (no changes).
+",
+                session.id
+            ),
         ));
     }
     let warnings = if args.keep_prepared {
@@ -1811,14 +1814,16 @@ async fn restart(ctx: &CliContext, args: &SessionRestartArgs) -> Result<CommandS
                 "serial": session.serial,
                 "cold_boot": args.cold_boot,
             }),
-            format!("Dry run: would restart AVD {avd} for session {} (no changes).
-", session.id),
+            format!(
+                "Dry run: would restart AVD {avd} for session {} (no changes).
+",
+                session.id
+            ),
         ));
     }
     let mut manager = ctx.emulator_manager()?;
     if let Some(timeout) = &args.timeout {
-        manager.boot_timeout =
-            parse_duration(timeout).map_err(ForgeError::invalid_argument)?;
+        manager.boot_timeout = parse_duration(timeout).map_err(ForgeError::invalid_argument)?;
     }
     let serial = session.serial()?.to_string();
     let stop = manager.stop(&serial, session.emulator_pid).await?;

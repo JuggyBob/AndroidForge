@@ -1227,7 +1227,9 @@ fn parse_region_wh(value: &str) -> Result<ui_color::Region> {
         )
     };
     if parts.len() != 4 {
-        return Err(invalid("--region must be four device-pixel integers: x1,y1,x2,y2"));
+        return Err(invalid(
+            "--region must be four device-pixel integers: x1,y1,x2,y2",
+        ));
     }
     let parsed = parts
         .iter()
@@ -2817,7 +2819,10 @@ mod tests {
         // The issue reproduction: 70,720,1010,965 must mean the rectangle
         // from (70,720) to (1010,965), not width 1010 / height 965.
         let region = parse_region_wh("70,720,1010,965").expect("region");
-        assert_eq!((region.x, region.y, region.width, region.height), (70, 720, 940, 245));
+        assert_eq!(
+            (region.x, region.y, region.width, region.height),
+            (70, 720, 940, 245)
+        );
         assert!(parse_region_wh("1010,965,70,720").is_err());
         assert!(parse_region_wh("1,2,3").is_err());
     }

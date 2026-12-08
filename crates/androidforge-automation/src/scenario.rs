@@ -1107,7 +1107,8 @@ text = "Welcome"
     }
 
     fn validator() -> jsonschema::Validator {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../androidforge-schemas/schema/scenario.schema.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../androidforge-schemas/schema/scenario.schema.json");
         let text = std::fs::read_to_string(&path).expect("read scenario schema");
         let schema: Value = serde_json::from_str(&text).expect("parse scenario schema");
         jsonschema::meta::validate(&schema).expect("scenario schema is not valid draft 2020-12");

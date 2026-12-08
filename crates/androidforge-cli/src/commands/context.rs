@@ -678,9 +678,9 @@ fn build_next_actions(
             if ensure.len() > 3 {
                 ensure.push("--json".to_string());
                 let reason = match explicit_serial {
-                    Some(serial) => format!(
-                        "No session is active; acquire a session for serial {serial}."
-                    ),
+                    Some(serial) => {
+                        format!("No session is active; acquire a session for serial {serial}.")
+                    }
                     None => "No session is active; acquire a session for the configured target."
                         .to_string(),
                 };

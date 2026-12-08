@@ -666,10 +666,7 @@ async fn run_spec_to_files(spec: &CommandSpec) -> std::io::Result<CommandOutput>
             }
         }
     };
-    let duration_ms = started
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
+    let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let (stdout, stdout_truncated) = read_capped(&stdout_path, spec.max_stdout);
     let (stderr, stderr_truncated) = read_capped(&stderr_path, spec.max_stderr);
     drop(stdout_file);

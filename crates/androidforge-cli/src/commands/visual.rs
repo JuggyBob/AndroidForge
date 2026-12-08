@@ -383,9 +383,10 @@ mod tests {
         )
         .unwrap();
         let value = serde_json::to_value(&diff).unwrap();
-        let schema: serde_json::Value =
-            serde_json::from_str(androidforge_schemas::schema("visual-diff.schema.json").expect("visual-diff schema"))
-                .unwrap();
+        let schema: serde_json::Value = serde_json::from_str(
+            androidforge_schemas::schema("visual-diff.schema.json").expect("visual-diff schema"),
+        )
+        .unwrap();
         let validator = jsonschema::validator_for(&schema).unwrap();
         if let Err(error) = validator.validate(&value) {
             panic!("visual-diff schema rejected payload: {error}\npayload: {value:#}");

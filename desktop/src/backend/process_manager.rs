@@ -92,7 +92,10 @@ pub fn spawn_operation(
         let cancelled = cancel_thread.load(Ordering::SeqCst) || timed_out;
         let envelope = parse_envelope(&stdout, &stderr).ok();
         let parse_error = if timed_out && envelope.is_none() {
-            Some(format!("operation timed out after {}s and was terminated", op_timeout.as_secs()))
+            Some(format!(
+                "operation timed out after {}s and was terminated",
+                op_timeout.as_secs()
+            ))
         } else if envelope.is_none() {
             Some(if stdout.trim().is_empty() {
                 "CLI produced no JSON output".to_string()

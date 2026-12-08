@@ -383,8 +383,10 @@ impl UiManager {
                                                 } else {
                                                     None
                                                 };
-                                                if let Some((hierarchy_package, foreground_package)) =
-                                                    &stale
+                                                if let Some((
+                                                    hierarchy_package,
+                                                    foreground_package,
+                                                )) = &stale
                                                 {
                                                     stale_detail = Some((
                                                         hierarchy_package.clone(),
@@ -756,6 +758,7 @@ impl UiManager {
     /// invocation: DOWN, optional hold, interpolated MOVEs, optional hold,
     /// UP. Unlike separate host-side motionevent calls, no host latency can
     /// turn the hold into a cancel or a slop-crossing jump.
+    #[allow(clippy::too_many_arguments)]
     pub async fn drag_touch_sequence(
         &self,
         serial: &str,
@@ -766,13 +769,21 @@ impl UiManager {
         hold_after_ms: u64,
         steps: u64,
     ) -> Result<()> {
-        let script = touch_sequence_script(from, to, duration_ms, hold_before_ms, hold_after_ms, steps);
+        let script =
+            touch_sequence_script(from, to, duration_ms, hold_before_ms, hold_after_ms, steps);
         let total_ms = duration_ms
             .saturating_add(hold_before_ms)
             .saturating_add(hold_after_ms);
-        let timeout = Duration::from_millis(total_ms.saturating_add(60_000)).max(Duration::from_secs(60));
+        let timeout =
+            Duration::from_millis(total_ms.saturating_add(60_000)).max(Duration::from_secs(60));
         self.adb
-            .shell_args_with_stdin(serial, &["sh".to_string()], script.into_bytes(), Some(timeout), None)
+            .shell_args_with_stdin(
+                serial,
+                &["sh".to_string()],
+                script.into_bytes(),
+                Some(timeout),
+                None,
+            )
             .await?;
         Ok(())
     }
@@ -1487,9 +1498,7 @@ impl UiManager {
                 let matches: Vec<UiMatch> = candidates
                     .iter()
                     .enumerate()
-                    .map(|(index, candidate)| {
-                        UiMatch::from_node(&hierarchy, index, candidate)
-                    })
+                    .map(|(index, candidate)| UiMatch::from_node(&hierarchy, index, candidate))
                     .collect();
                 return Err(ForgeError::new(
                     ErrorCode::ElementNotActionable,
@@ -1528,8 +1537,11 @@ impl UiManager {
                             .collect();
                         containing.sort_by_key(|node| node.bounds.area());
                         match containing.first() {
-                            Some(node) if containing.len() == 1
-                                || containing[0].bounds.area() != containing[1].bounds.area() => {
+                            Some(node)
+                                if containing.len() == 1
+                                    || containing[0].bounds.area()
+                                        != containing[1].bounds.area() =>
+                            {
                                 Some((*node).clone())
                             }
                             _ => {
@@ -1573,8 +1585,15 @@ impl UiManager {
                 }
             }
         };
-        self.scroll_in_bounds(serial, direction, &hierarchy, display, selected_scrollable, None)
-            .await
+        self.scroll_in_bounds(
+            serial,
+            direction,
+            &hierarchy,
+            display,
+            selected_scrollable,
+            None,
+        )
+        .await
     }
 
     /// Scroll the largest visible scrollable container (the historical
@@ -1589,7 +1608,8 @@ impl UiManager {
             .filter(|node| node.scrollable && node.visible())
             .max_by_key(|node| node.bounds.area())
             .cloned();
-        self.scroll_in_bounds(serial, direction, &hierarchy, display, selected, None).await
+        self.scroll_in_bounds(serial, direction, &hierarchy, display, selected, None)
+            .await
     }
 
     /// Scroll inside an explicit gesture rectangle (device pixels). This is
@@ -1697,7 +1717,7 @@ impl UiManager {
             .input_swipe(serial, x1 as u32, y1 as u32, x2 as u32, y2 as u32, 350)
             .await?;
         Ok(ScrollResult {
-            container_ref: Some(crate::selector::observation_ref(&node)),
+            container_ref: Some(crate::selector::observation_ref(node)),
             container_path: Some(node.path.clone()),
             direction: direction.to_string(),
             start_x: x1,
@@ -1813,9 +1833,7 @@ impl UiManager {
             keyboard_hidden,
             back_sent: true,
             foreground_package_before: foreground_before.map(|focus| focus.package),
-            foreground_package_after: foreground_after
-                .as_ref()
-                .map(|focus| focus.package.clone()),
+            foreground_package_after: foreground_after.as_ref().map(|focus| focus.package.clone()),
             foreground_activity_after: foreground_after.and_then(|focus| focus.activity),
         })
     }
@@ -2354,8 +2372,10 @@ fn touch_sequence_script(
         lines.push(sleep_line(hold_after_ms));
     }
     lines.push(format!("input motionevent UP {} {}", to.0, to.1));
-    lines.join("
-")
+    lines.join(
+        "
+",
+    )
 }
 
 fn scrollable_candidates(hierarchy: &UiHierarchy) -> Vec<UiNode> {

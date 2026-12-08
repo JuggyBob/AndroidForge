@@ -623,11 +623,7 @@ pub(crate) async fn inspect_tool(
 /// Classify a failed tool probe. A present executable whose version probe
 /// errors, or Java that is missing/invalid/too old for Maestro, is degraded -
 /// never reported as available merely because the file exists.
-fn tool_probe_degraded_reason(
-    name: &str,
-    version: Option<&str>,
-    probe_ok: bool,
-) -> Option<String> {
+fn tool_probe_degraded_reason(name: &str, version: Option<&str>, probe_ok: bool) -> Option<String> {
     let text = version?;
     let lower = text.to_ascii_lowercase();
     if lower.contains("java_home") && (lower.contains("invalid") || lower.contains("error")) {
@@ -2254,7 +2250,7 @@ mod capacity_tests {
         );
         assert!(
             tool_probe_degraded_reason("maestro", Some("Maestro 2.12.1"), true).is_none()
-                || std::env::var("JAVA_HOME").map_or(false, |home| {
+                || std::env::var("JAVA_HOME").is_ok_and(|home| {
                     !home.trim().is_empty() && !std::path::Path::new(home.trim()).is_dir()
                 })
         );

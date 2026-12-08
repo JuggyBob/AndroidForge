@@ -853,7 +853,8 @@ fn every_schema_file_on_disk_is_registered() {
         .iter()
         .filter_map(|value| value.as_str().map(str::to_string))
         .collect();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../androidforge-schemas/schema");
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../androidforge-schemas/schema");
     let mut on_disk = std::collections::BTreeSet::new();
     for entry in std::fs::read_dir(&dir).expect("schema dir").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

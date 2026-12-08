@@ -6,9 +6,6 @@ yanked = "deny"
 # accesskit/atspi on Linux. Migrations are tracked as post-0.9.4 work.
 ignore = [
   "RUSTSEC-2026-0543",
-  "RUSTSEC-2026-0370",
-  "RUSTSEC-2026-0371",
-  "RUSTSEC-2026-0372",
 ]
 
 [licenses]

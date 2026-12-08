@@ -584,7 +584,10 @@ pub async fn matrix(cli: &Cli, args: &AgentMatrixArgs) -> Result<CommandSuccess>
             acquisition_mode.as_deref(),
             Some("existing_session" | "reused_session" | "attached_existing")
         );
-        if !args.keep_sessions && !keep_existing_session && let Some(session_id) = &session_id {
+        if !args.keep_sessions
+            && !keep_existing_session
+            && let Some(session_id) = &session_id
+        {
             target_result.cleanup = release_matrix_session(&ctx, session_id, &owner).await?;
         } else {
             target_result.cleanup = if args.keep_sessions {

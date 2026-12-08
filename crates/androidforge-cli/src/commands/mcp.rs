@@ -366,7 +366,9 @@ async fn tool_status(cli: &Cli, requested: Option<&str>) -> Result<CommandSucces
         "java": toolchain.java.as_ref().map(|path| path.to_string_lossy().into_owned()),
         "install_command": "androidforge tools install maestro --yes",
     });
-    let human = if let Some(path) = &path_on_disk && !usable {
+    let human = if let Some(path) = &path_on_disk
+        && !usable
+    {
         format!(
             "maestro present but not usable ({})\npath: {}\nreason: {}\nInstall a JDK 17+ and point JAVA_HOME at it, then recheck with doctor.\n",
             source,
@@ -1836,25 +1838,53 @@ fn run_cli(argv: &[String]) -> (bool, String, String) {
     );
     let dir = std::env::temp_dir().join(format!("androidforge-mcp-{unique}"));
     if let Err(error) = std::fs::create_dir_all(&dir) {
-        return (false, String::new(), format!("could not create MCP temp dir: {error}"));
+        return (
+            false,
+            String::new(),
+            format!("could not create MCP temp dir: {error}"),
+        );
     }
     let stdout_path = dir.join("stdout.log");
     let stderr_path = dir.join("stderr.log");
     let stdout_file = match std::fs::File::create(&stdout_path) {
         Ok(file) => file,
-        Err(error) => return (false, String::new(), format!("could not create MCP stdout temp file: {error}")),
+        Err(error) => {
+            return (
+                false,
+                String::new(),
+                format!("could not create MCP stdout temp file: {error}"),
+            );
+        }
     };
     let stderr_file = match std::fs::File::create(&stderr_path) {
         Ok(file) => file,
-        Err(error) => return (false, String::new(), format!("could not create MCP stderr temp file: {error}")),
+        Err(error) => {
+            return (
+                false,
+                String::new(),
+                format!("could not create MCP stderr temp file: {error}"),
+            );
+        }
     };
     let stdout_handle = match stdout_file.try_clone() {
         Ok(file) => file,
-        Err(error) => return (false, String::new(), format!("could not clone MCP stdout temp file: {error}")),
+        Err(error) => {
+            return (
+                false,
+                String::new(),
+                format!("could not clone MCP stdout temp file: {error}"),
+            );
+        }
     };
     let stderr_handle = match stderr_file.try_clone() {
         Ok(file) => file,
-        Err(error) => return (false, String::new(), format!("could not clone MCP stderr temp file: {error}")),
+        Err(error) => {
+            return (
+                false,
+                String::new(),
+                format!("could not clone MCP stderr temp file: {error}"),
+            );
+        }
     };
     let mut child = match Command::new(exe)
         .args(argv)
@@ -2898,8 +2928,7 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
         "androidforge_fixture_run" => {
             if !arg_bool(arguments, "dry_run") && !arg_bool(arguments, "confirm") {
                 return Err(
-                    "androidforge_fixture_run is destructive and requires confirm=true"
-                        .to_string(),
+                    "androidforge_fixture_run is destructive and requires confirm=true".to_string(),
                 );
             }
             let fixture = arg_str(arguments, "name")
@@ -4454,7 +4483,11 @@ mod tests {
         assert_eq!(parse_duration_secs_loose("20m"), Some(1200));
         assert_eq!(parse_duration_secs_loose("1h30m"), Some(5400));
         assert_eq!(parse_duration_secs_loose("soon"), None);
-        let argv = vec!["build".to_string(), "--timeout".to_string(), "20m".to_string()];
+        let argv = vec![
+            "build".to_string(),
+            "--timeout".to_string(),
+            "20m".to_string(),
+        ];
         assert_eq!(mcp_execution_limit(&argv).as_secs(), 1260);
         assert_eq!(mcp_execution_limit(&["build".to_string()]).as_secs(), 600);
     }
