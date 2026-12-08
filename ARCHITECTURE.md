@@ -111,9 +111,10 @@ not included in its own checksum list. Screenshots, recordings and full logs req
 
 ### Stable element references
 
-Every observation assigns opaque `el-...` refs to the nodes it returns. The ref material includes the
-observation token, path, semantic attributes and bounds, so equivalent nodes are deterministic within
-one observation but not reused across observations. The stored observation is authoritative. Before an
+Every observation assigns opaque `el-...` refs to the nodes it returns. The ref material is the
+node path, semantic attributes and bounds only (the observation token is deliberately excluded), so
+equivalent nodes are deterministic and the same ref is reused across observations; a ref is valid only
+together with the observation token that produced it. The stored observation is authoritative. Before an
 action, the CLI loads the token, checks session/boot/device identity, finds the ref, then calls the UI
 manager with a `NodeExpectation`. The manager performs one fresh hierarchy dump and refuses dispatch if
 the path, identity, bounds, visibility, enabled state or actionability changed. No selector or coordinate

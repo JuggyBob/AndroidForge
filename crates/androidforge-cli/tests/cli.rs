@@ -4821,7 +4821,7 @@ fn f1_run(
 fn f1_validate(name: &str, value: &Value) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
-        .join("..")
+        .join("androidforge-schemas")
         .join("schema")
         .join(name);
     let schema: Value =

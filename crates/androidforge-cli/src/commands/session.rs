@@ -444,7 +444,7 @@ async fn start(ctx: &CliContext, args: &SessionStartArgs) -> Result<CommandSucce
             args.cores,
             args.cold_boot,
             args.snapshot_save,
-            &[],
+            &gpu_extra_args(args),
             &log_dir,
         )
         .await;
@@ -457,6 +457,8 @@ async fn start(ctx: &CliContext, args: &SessionStartArgs) -> Result<CommandSucce
     };
     session.emulator_pid = Some(started.pid);
     session.emulator_args = started.args.clone();
+    session.emulator_log_path = Some(started.log_path.clone());
+    session.emulator_stderr_log_path = Some(started.stderr_log_path.clone());
     session.mark_ready(&ctx.paths)?;
     let device = started.device.clone();
     let warnings = prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await?;
@@ -843,6 +845,7 @@ async fn ensure_once(ctx: &CliContext, args: &SessionEnsureArgs) -> Result<Comma
     let _lock = EnsureLock::acquire(&ctx.paths, &identity).await?;
     let adb = ctx.adb()?;
     let mut legacy_warning = None;
+    let mut recovered_dead_emulator = false;
 
     for entry in list_sessions(&ctx.paths)? {
         if matches!(
@@ -945,6 +948,7 @@ async fn ensure_once(ctx: &CliContext, args: &SessionEnsureArgs) -> Result<Comma
                 &ctx.paths,
                 format!("emulator process for {serial} is no longer running"),
             );
+            recovered_dead_emulator = true;
             continue;
         }
 
@@ -1011,6 +1015,7 @@ async fn ensure_once(ctx: &CliContext, args: &SessionEnsureArgs) -> Result<Comma
                 windowed: false,
                 memory: None,
                 cores: None,
+                gpu: args.gpu.clone(),
                 cold_boot: false,
                 snapshot_save: args.snapshot_save,
                 reuse: true,
@@ -1053,7 +1058,11 @@ async fn ensure_once(ctx: &CliContext, args: &SessionEnsureArgs) -> Result<Comma
         inspected.as_ref(),
         acquisition_mode,
         readiness,
-        Vec::new(),
+        if recovered_dead_emulator {
+            vec!["recovered_dead_emulator".to_string()]
+        } else {
+            Vec::new()
+        },
         warnings,
     )
 }
@@ -1412,6 +1421,29 @@ async fn release(
         .with_suggestion("Otherwise use `androidforge session release` without --stop.")
         .session(session.id.clone()));
     }
+    if ctx.dry_run {
+        return Ok(success(
+            "session.release",
+            serde_json::json!({
+                "dry_run": true,
+                "session_id": session.id,
+                "would_release": true,
+                "would_stop": args.stop || force_stop,
+                "would_restore_prepared": !args.keep_prepared,
+                "serial": session.serial,
+            }),
+            format!(
+                "Dry run: would release session {}{} (no changes).
+",
+                session.id,
+                if args.stop || force_stop {
+                    " and stop its emulator"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
     let warnings = if args.keep_prepared {
         Vec::new()
     } else {
@@ -1491,6 +1523,21 @@ async fn stop(ctx: &CliContext, args: &SessionStopArgs) -> Result<CommandSuccess
         )
         .session(session.id.clone()));
     }
+    if ctx.dry_run {
+        return Ok(success(
+            "session.stop",
+            serde_json::json!({
+                "dry_run": true,
+                "session_id": session.id,
+                "would_stop": true,
+                "would_release": true,
+                "would_restore_prepared": !args.keep_prepared,
+                "serial": session.serial,
+            }),
+            format!("Dry run: would stop the emulator and release session {} (no changes).
+", session.id),
+        ));
+    }
     let warnings = if args.keep_prepared {
         Vec::new()
     } else {
@@ -1542,7 +1589,11 @@ async fn restore_prepared(ctx: &CliContext, session: &mut Session) -> Vec<String
         }
     });
     match preparer.restore(&serial, session, &ctx.paths).await {
-        Ok(result) => result.warnings,
+        Ok(result) => {
+            session.prepared = false;
+            let _ = session.save(&ctx.paths);
+            result.warnings
+        }
         Err(error) => vec![format!(
             "could not restore device preparation: {}",
             error.message()
@@ -1748,7 +1799,27 @@ async fn restart(ctx: &CliContext, args: &SessionRestartArgs) -> Result<CommandS
     })?;
     let port = session.port;
     let headless = session.headless;
-    let manager = ctx.emulator_manager()?;
+    if ctx.dry_run {
+        return Ok(success(
+            "session.restart",
+            serde_json::json!({
+                "dry_run": true,
+                "session_id": session.id,
+                "would_restart": true,
+                "avd": avd,
+                "port": port,
+                "serial": session.serial,
+                "cold_boot": args.cold_boot,
+            }),
+            format!("Dry run: would restart AVD {avd} for session {} (no changes).
+", session.id),
+        ));
+    }
+    let mut manager = ctx.emulator_manager()?;
+    if let Some(timeout) = &args.timeout {
+        manager.boot_timeout =
+            parse_duration(timeout).map_err(ForgeError::invalid_argument)?;
+    }
     let serial = session.serial()?.to_string();
     let stop = manager.stop(&serial, session.emulator_pid).await?;
     if !stop.process_exited && !stop.adb_disconnected {
@@ -1774,6 +1845,8 @@ async fn restart(ctx: &CliContext, args: &SessionRestartArgs) -> Result<CommandS
         .await?;
     session.emulator_pid = Some(started.pid);
     session.emulator_args = started.args.clone();
+    session.emulator_log_path = Some(started.log_path.clone());
+    session.emulator_stderr_log_path = Some(started.stderr_log_path.clone());
     session.mark_ready(&ctx.paths)?;
     let device = started.device;
     let warnings = prepare_session(ctx, &mut session, &device, false, false).await?;
@@ -1813,6 +1886,13 @@ fn session_success(
         .with_artifacts(Vec::new()))
 }
 
+fn gpu_extra_args(args: &SessionStartArgs) -> Vec<String> {
+    match &args.gpu {
+        Some(gpu) => vec!["-gpu".to_string(), gpu.clone()],
+        None => Vec::new(),
+    }
+}
+
 async fn prepare_session(
     ctx: &CliContext,
     session: &mut Session,
@@ -1821,6 +1901,11 @@ async fn prepare_session(
     no_wake: bool,
 ) -> Result<Vec<String>> {
     let adb = ctx.adb()?;
+    if prepare {
+        // Explicit device preparation changes settings on the device, so it
+        // goes through the same scoped physical gate as devices prepare.
+        ctx.ensure_risk_allowed(device, Risk::Data, "preparing a device")?;
+    }
     let preparer = DevicePreparer::new(adb);
     let options = if prepare {
         DevicePrepareOptions {
@@ -1852,7 +1937,21 @@ async fn prepare_session(
         }
         warnings.extend(wake.notes.clone());
     }
-    session.add_note(&ctx.paths, format!("prepared at {}", now_rfc3339()))?;
+    session.prepared = prepare && result.prepared;
+    if prepare {
+        if result.prepared {
+            session.add_note(&ctx.paths, format!("prepared at {}", now_rfc3339()))?;
+        } else {
+            session.add_note(
+                &ctx.paths,
+                "prepare requested but no device settings were applied".to_string(),
+            )?;
+        }
+    } else {
+        // Wake-only attach/start: no settings were prepared, so do not claim
+        // a prepared timestamp. Persist the explicit false state.
+        session.save(&ctx.paths)?;
+    }
     Ok(warnings)
 }
 
@@ -1935,9 +2034,13 @@ pub async fn emulator(ctx: &CliContext, command: &EmulatorCommand) -> Result<Com
                         .find(|avd| avd.name == name)
                         .and_then(|avd| avd.ram_mb)
                 });
+            let log_dir = session
+                .as_ref()
+                .map(|session| ctx.paths.sessions_dir().join(&session.id).join("logs"));
             let context = StatusContext {
                 owner: session.as_ref().map(|session| session.owner.as_str()),
                 session_id: session.as_ref().map(|session| session.id.as_str()),
+                log_dir: log_dir.as_deref(),
                 avd_ram_mb,
                 capacity: Some(&capacity_snapshot),
             };

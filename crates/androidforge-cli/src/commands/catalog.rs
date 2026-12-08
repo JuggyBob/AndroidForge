@@ -324,7 +324,86 @@ fn safety(path: &[String]) -> &'static str {
     // session and contacts no ADB device. Its install/launch flags reuse the
     // already-classified app paths and their physical gates, and the curated
     // MCP build tool deliberately omits those flags.
-    "read-only"
+    const READ_ONLY: &[&str] = &[
+        "doctor",
+        "context",
+        "config",
+        "capabilities",
+        "schema",
+        "agent brief",
+        "build",
+        "devices list",
+        "devices inspect",
+        "devices wait",
+        "avd list",
+        "avd images",
+        "artifacts scan-secrets",
+        "emulator status",
+        "emulator list",
+        "ports",
+        "session list",
+        "session inspect",
+        "session status",
+        "snapshot list",
+        "ui dump",
+        "ui inspect",
+        "ui observe",
+        "ui diff",
+        "ui find",
+        "ui wait",
+        "ui assert",
+        "ui bounds",
+        "ui assert-no-text",
+        "ui settle",
+        "ui focused",
+        "ui audit",
+        "capture screenshot",
+        "capture frame",
+        "capture assert-color",
+        "capture contrast",
+        "capture baseline",
+        "capture record status",
+        "diagnostics collect",
+        "diagnostics crashes",
+        "diagnostics frames",
+        "diagnostics health",
+        "diagnostics inspect",
+        "diagnostics logcat status",
+        "diagnostics logcat query",
+        "notifications list",
+        "notifications channels",
+        "notifications wait",
+        "notifications assert",
+        "jobs list",
+        "app list",
+        "app status",
+        "app verify-installed",
+        "app data export",
+        "apk inspect",
+        "apk resolve",
+        "apk diff",
+        "report list",
+        "report show",
+        "report export",
+        "report compare",
+        "run status",
+        "run events",
+        "run start",
+        "run end",
+        "report bundle",
+        "devices tag list",
+        "network mock scenarios",
+        "tools status",
+        "tools catalog",
+        "scenario validate",
+    ];
+    if READ_ONLY.iter().any(|prefix| joined.starts_with(prefix)) {
+        return "read-only";
+    }
+    // Fail closed: a leaf that is not explicitly classified above is treated
+    // as device-mutating (MCP then requires confirm=true) rather than being
+    // exposed as read-only by default.
+    "device-mutation"
 }
 
 fn examples(path: &str, arguments: &[CatalogArg]) -> Vec<String> {

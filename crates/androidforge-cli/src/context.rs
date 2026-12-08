@@ -8,7 +8,8 @@ use androidforge_core::model::{Device, DeviceKind, DeviceState};
 use androidforge_core::paths::ForgePaths;
 use androidforge_core::redact::Redactor;
 use androidforge_core::session::{
-    Session, SessionState, check_serial_ownership, owner_of_serial, resolve_session_id,
+    Session, SessionKind, SessionState, check_serial_ownership, owner_of_serial,
+    resolve_session_id,
 };
 use androidforge_core::toolchain::Toolchain;
 use androidforge_core::util::parse_duration;
@@ -125,6 +126,7 @@ pub struct CliContext {
     pub allow_physical_mutation: bool,
     pub scoped_physical: ScopedPhysicalFlags,
     pub no_failure_capture: bool,
+    pub failure_profile: Option<String>,
     pub session_arg: Option<String>,
     pub serial_arg: Option<String>,
     pub run_arg: Option<String>,
@@ -164,6 +166,7 @@ impl CliContext {
             allow_physical_mutation: cli.allow_physical_mutation,
             scoped_physical: ScopedPhysicalFlags::from_cli(cli),
             no_failure_capture: cli.no_failure_capture,
+            failure_profile: cli.failure_profile.clone(),
             session_arg: cli.session.clone(),
             serial_arg: cli.serial.clone(),
             run_arg: cli.run.clone(),
@@ -207,7 +210,8 @@ impl CliContext {
             Duration::from_millis(self.config.file.ui.settle_interval_ms.max(50)),
             self.config.file.ui.tap_clickable_ancestor,
             self.config.file.ui.text_verify,
-        ))
+        )
+        .with_hierarchy_freshness_check(true))
     }
 
     pub fn emulator_manager(&self) -> Result<EmulatorManager> {
@@ -389,8 +393,23 @@ impl CliContext {
         } else {
             check_serial_ownership(&self.paths, &serial, None)?;
         }
-        let device = adb.inspect(&serial).await?;
+        let device = match adb.inspect(&serial).await {
+            Ok(device) => device,
+            Err(error) => {
+                if let Some(session) = session
+                    && emulator_process_dead(session)
+                {
+                    return Err(emulator_process_exited_error(&self.paths, session, &serial));
+                }
+                return Err(error);
+            }
+        };
         if !device.state.is_operational() {
+            if let Some(session) = session
+                && emulator_process_dead(session)
+            {
+                return Err(emulator_process_exited_error(&self.paths, session, &serial));
+            }
             let code = match device.state {
                 DeviceState::Unauthorized => ErrorCode::DeviceUnauthorized,
                 DeviceState::Offline => ErrorCode::DeviceOffline,
@@ -470,6 +489,76 @@ impl CliContext {
     }
 }
 
+fn emulator_process_dead(session: &Session) -> bool {
+    session.kind == SessionKind::Emulator
+        && session
+            .emulator_pid
+            .map(|pid| !androidforge_process::process_exists(pid))
+            .unwrap_or(false)
+}
+
+fn emulator_process_exited_error(
+    paths: &ForgePaths,
+    session: &Session,
+    serial: &str,
+) -> ForgeError {
+    let log_dir = paths.sessions_dir().join(&session.id).join("logs");
+    let fallback_log = session
+        .port
+        .map(|port| log_dir.join(format!("emulator-{port}.log")));
+    let fallback_stderr = session
+        .port
+        .map(|port| log_dir.join(format!("emulator-{port}.stderr.log")));
+    let log_path = session
+        .emulator_log_path
+        .clone()
+        .map(std::path::PathBuf::from)
+        .or(fallback_log);
+    let stderr_path = session
+        .emulator_stderr_log_path
+        .clone()
+        .map(std::path::PathBuf::from)
+        .or(fallback_stderr);
+    let mut error = ForgeError::new(
+        ErrorCode::DeviceNotFound,
+        format!("emulator process for {serial} is no longer running (session {}, pid {:?}); the device is gone, not an app or selector failure", session.id, session.emulator_pid),
+    )
+    .with_context_string("reason", "emulator_process_exited")
+    .with_context_string("session_id", session.id.clone())
+    .device(serial.to_string());
+    if let Some(pid) = session.emulator_pid {
+        error = error.with_context("pid", serde_json::json!(pid));
+    }
+    if let Some(path) = &log_path {
+        error = error.with_context_string("emulator_log_path", path.to_string_lossy().into_owned());
+        let tail = read_log_tail_lines(path, 40);
+        if !tail.is_empty() {
+            error = error.with_context_string("emulator_log_tail", tail);
+        }
+    }
+    if let Some(path) = &stderr_path {
+        error = error.with_context_string("emulator_stderr_log_path", path.to_string_lossy().into_owned());
+        let tail = read_log_tail_lines(path, 40);
+        if !tail.is_empty() {
+            error = error.with_context_string("emulator_stderr_tail", tail);
+        }
+    }
+    error
+        .with_suggestion("Inspect the emulator and stderr log tails above for the crash reason (for example a qemu access violation).")
+        .with_suggestion("Relaunch with androidforge session ensure for the same AVD and owner; it records recovered_dead_emulator. App data survives emulator restarts.")
+        .with_suggestion("Workaround: launch the AVD detached through WMI, then androidforge session ensure --serial <serial> to attach from AndroidForge.")
+}
+
+fn read_log_tail_lines(path: &std::path::Path, lines: usize) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    let tail = all[start..].join("\n");
+    tail.chars().take(3000).collect()
+}
+
 fn check_physical_risk(
     device: &Device,
     master_allowed: bool,
@@ -477,33 +566,59 @@ fn check_physical_risk(
     risk: Risk,
     operation: &str,
 ) -> Result<()> {
-    check_physical_mutation(device, master_allowed || scoped_allowed, operation).map_err(|error| {
-        error.with_suggestion(format!(
-            "This operation is gated by {}; use --allow-physical-mutation only when every physical-device risk is intended.",
-            risk.flag()
-        ))
-    })
+    check_physical_mutation_scoped(device, master_allowed || scoped_allowed, operation, Some(risk))
 }
 
 fn check_physical_mutation(device: &Device, allowed: bool, operation: &str) -> Result<()> {
+    check_physical_mutation_scoped(device, allowed, operation, Risk::for_operation(operation))
+}
+
+/// Blocked-physical errors lead with the narrow scoped flag for the operation.
+/// The --allow-physical-mutation superset is mentioned last, deliberately:
+/// agents tend to copy the first suggestion they see.
+fn check_physical_mutation_scoped(
+    device: &Device,
+    allowed: bool,
+    operation: &str,
+    risk: Option<Risk>,
+) -> Result<()> {
     if device.kind == DeviceKind::Emulator || allowed {
         return Ok(());
     }
-    Err(ForgeError::new(
+    let confirm = risk
+        .map(|risk| format!("{} (or --allow-physical-mutation when every physical-device risk is intended)", risk.flag()))
+        .unwrap_or_else(|| "--allow-physical-mutation".to_string());
+    let mut error = ForgeError::new(
         ErrorCode::PhysicalDeviceMutationBlocked,
         format!(
-            "{operation} would change physical device {} ({}); pass --allow-physical-mutation to confirm",
+            "{operation} would change physical device {} ({}); pass {confirm} to confirm",
             device.serial,
             device.model.as_deref().unwrap_or("unknown model")
         ),
     )
-    .with_suggestion(
-        "Physical devices are protected by default because their data is not disposable.",
-    )
-    .with_suggestion(
-        "Use a disposable emulator for destructive tests, or rerun with --allow-physical-mutation.",
-    )
-    .device(device.serial.clone()))
+    .device(device.serial.clone());
+    if let Some(risk) = risk {
+        error = error.with_suggestion(format!(
+            "This operation is gated by {}; pass {} to confirm only this risk.",
+            risk.flag(),
+            risk.flag()
+        ));
+    }
+    error = error
+        .with_suggestion(
+            "Physical devices are protected by default because their data is not disposable.",
+        )
+        .with_suggestion(if risk.is_some() {
+            "Use a disposable emulator for destructive tests, or rerun with the scoped flag above."
+        } else {
+            "Use a disposable emulator for destructive tests, or rerun with --allow-physical-mutation."
+        });
+    if risk.is_some() {
+        error = error.with_suggestion(
+            "Use --allow-physical-mutation only when every physical-device risk is intended.",
+        );
+    }
+    Err(error)
 }
 
 #[cfg(test)]
@@ -540,7 +655,17 @@ mod tests {
 
         let error = check_physical_mutation(&device, false, "uninstalling an app").unwrap_err();
         assert_eq!(error.code(), ErrorCode::PhysicalDeviceMutationBlocked);
-        assert!(error.message().contains("--allow-physical-mutation"));
+        // The scoped flag leads; the superset is mentioned only afterwards.
+        assert!(error.message().contains("--allow-physical-install"));
+        assert!(error_mentions(&error, "--allow-physical-mutation"));
+        let combined = format!(
+            "{} {}",
+            error.message(),
+            error.body().suggestions.join(" ")
+        );
+        let scoped_at = combined.find("--allow-physical-install").unwrap();
+        let master_at = combined.find("--allow-physical-mutation").unwrap();
+        assert!(scoped_at < master_at, "scoped flag must lead: {combined}");
         assert!(check_physical_mutation(&device, true, "uninstalling an app").is_ok());
 
         let mut emulator = device;

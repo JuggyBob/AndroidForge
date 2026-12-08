@@ -523,6 +523,8 @@ async fn prepare(ctx: &CliContext, args: &PrepareArgs) -> Result<CommandSuccess>
     let result = preparer
         .prepare(&serial, &options, &mut session, &ctx.paths)
         .await?;
+    session.prepared = result.prepared;
+    let _ = session.save(&ctx.paths);
     let human = format!(
         "Prepared {}: {} change(s), {} warning(s)\n",
         serial,

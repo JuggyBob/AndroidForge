@@ -42,9 +42,34 @@ pub struct CollectionResult {
     pub app_states: Option<androidforge_app::AppStates>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FailureProfile {
+    /// Screenshot, hierarchy, focused nodes, app status/crash summary and a
+    /// short logcat tail. No dumpsys service dumps.
+    Compact,
+    /// The complete bundle, including dumpsys services when configured.
+    Full,
+}
+
+impl FailureProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Full => "full",
+        }
+    }
+}
+
+fn default_failure_profile() -> String {
+    "full".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailureBundle {
     pub reason: String,
+    #[serde(default = "default_failure_profile")]
+    pub profile: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<ArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -227,7 +252,12 @@ pub async fn collect_diagnostics(
             match adb.dumpsys(serial, service).await {
                 Ok(text) => {
                     let relative = format!("diagnostics/{}-{stamp}.txt", service.replace('.', "_"));
-                    match run.write_text_artifact(&relative, "dumpsys", Some(service), &text) {
+                    match run.write_text_artifact(
+                        &relative,
+                        "dumpsys",
+                        Some(service),
+                        &run.redactor().redact(&text),
+                    ) {
                         Ok(artifact) => {
                             dumps.push(DiagnosticDump {
                                 name: service.to_string(),
@@ -290,6 +320,39 @@ pub async fn capture_failure_bundle(
     reason: &str,
     include_dumps: bool,
 ) -> FailureBundle {
+    capture_failure_bundle_with_profile(
+        adb,
+        ui,
+        app,
+        run,
+        serial,
+        package,
+        reason,
+        include_dumps,
+        FailureProfile::Full,
+    )
+    .await
+}
+
+pub async fn capture_failure_bundle_with_profile(
+    adb: &AdbClient,
+    ui: Option<&UiManager>,
+    app: Option<&AppManager>,
+    run: &mut RunContext,
+    serial: &str,
+    package: Option<&str>,
+    reason: &str,
+    include_dumps: bool,
+    profile: FailureProfile,
+) -> FailureBundle {
+    let (log_lines, max_log_bytes, include_dumps) = match profile {
+        FailureProfile::Compact => (200usize, 512 * 1024usize, false),
+        FailureProfile::Full => (
+            if package.is_some() { 800 } else { 300 },
+            4 * 1024 * 1024,
+            include_dumps,
+        ),
+    };
     let result = collect_diagnostics(
         adb,
         ui,
@@ -297,14 +360,15 @@ pub async fn capture_failure_bundle(
         run,
         serial,
         package,
-        if package.is_some() { 800 } else { 300 },
-        4 * 1024 * 1024,
+        log_lines,
+        max_log_bytes,
         include_dumps,
     )
     .await;
     match result {
         Ok(result) => FailureBundle {
             reason: reason.to_string(),
+            profile: profile.as_str().to_string(),
             artifacts: result.artifacts,
             warnings: result.warnings,
             focused_nodes: result.focused_nodes,
@@ -312,6 +376,7 @@ pub async fn capture_failure_bundle(
         },
         Err(error) => FailureBundle {
             reason: reason.to_string(),
+            profile: profile.as_str().to_string(),
             artifacts: error.body().artifacts.clone(),
             warnings: vec![format!(
                 "failure evidence collection failed: {}",
@@ -330,7 +395,11 @@ fn focused_nodes_from(hierarchy: &UiHierarchy) -> Vec<serde_json::Value> {
         .map(|node| {
             serde_json::json!({
                 "path": node.path,
-                "text": node.text,
+                "text": if node.password {
+                    node.text.as_ref().map(|_| "[password]")
+                } else {
+                    node.text.as_deref()
+                },
                 "content_desc": node.content_desc,
                 "resource_id": node.resource_id,
                 "class": node.class,

@@ -277,6 +277,11 @@ pub struct ToolInfo {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Machine-readable reason a present tool is unusable (for example a
+    /// broken JAVA_HOME for Maestro). Present only when `available` is false
+    /// but the executable was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
 }
 
 impl ToolInfo {
@@ -287,6 +292,7 @@ impl ToolInfo {
             version: None,
             available: false,
             note: Some(note.into()),
+            degraded_reason: None,
         }
     }
 
@@ -301,6 +307,27 @@ impl ToolInfo {
             version,
             available: true,
             note: None,
+            degraded_reason: None,
+        }
+    }
+
+    /// A tool whose executable exists but whose probe failed (bad Java,
+    /// invalid JAVA_HOME, non-zero `--version`, ...). Never reported as
+    /// `available: true`.
+    pub fn degraded(
+        name: impl Into<String>,
+        path: impl Into<String>,
+        version: Option<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        let reason = reason.into();
+        Self {
+            name: name.into(),
+            path: Some(path.into()),
+            version,
+            available: false,
+            note: Some(reason.clone()),
+            degraded_reason: Some(reason),
         }
     }
 }

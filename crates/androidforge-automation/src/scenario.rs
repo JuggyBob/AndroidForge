@@ -420,6 +420,11 @@ fn describe_assert(expect: &AssertSpec) -> String {
     }
 }
 
+/// Hard cap on scenario repetitions. Each iteration runs the full step list
+/// against a device, so counts beyond this are never legitimate; the cap
+/// also keeps the pre-allocated iteration vector bounded.
+pub const MAX_SCENARIO_REPEAT_COUNT: u32 = 1_000;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScenarioRepeat {
@@ -718,6 +723,12 @@ pub fn validate_manifest(manifest: &ScenarioManifest) -> Result<()> {
         return Err(invalid(format!(
             "scenario '{}' repeat.count must be at least 1",
             manifest.name
+        )));
+    }
+    if manifest.repeat.count > MAX_SCENARIO_REPEAT_COUNT {
+        return Err(invalid(format!(
+            "scenario '{}' repeat.count {} exceeds the maximum of {}",
+            manifest.name, manifest.repeat.count, MAX_SCENARIO_REPEAT_COUNT
         )));
     }
     for (index, step) in manifest.steps.iter().enumerate() {
@@ -1096,7 +1107,7 @@ text = "Welcome"
     }
 
     fn validator() -> jsonschema::Validator {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/scenario.schema.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../androidforge-schemas/schema/scenario.schema.json");
         let text = std::fs::read_to_string(&path).expect("read scenario schema");
         let schema: Value = serde_json::from_str(&text).expect("parse scenario schema");
         jsonschema::meta::validate(&schema).expect("scenario schema is not valid draft 2020-12");

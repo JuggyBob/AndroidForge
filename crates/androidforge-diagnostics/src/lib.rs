@@ -29,7 +29,10 @@ pub use capture_launch::{
     MAX_FPS, MAX_FRAME_TIMEOUT_MS, MIN_DURATION_MS, MIN_FPS, analyze_launch_frames,
     assert_first_frame, sample_launch_capture,
 };
-pub use collect::{CollectionResult, DiagnosticDump, capture_failure_bundle, collect_diagnostics};
+pub use collect::{
+    CollectionResult, DiagnosticDump, FailureBundle, FailureProfile, capture_failure_bundle,
+    capture_failure_bundle_with_profile, collect_diagnostics,
+};
 pub use device_state::{
     BatteryState, DeviceStateManager, DozeState, NetworkState, ProxyState, StandbyState, TimeState,
 };

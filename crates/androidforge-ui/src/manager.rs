@@ -82,6 +82,10 @@ pub struct SettleResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScrollResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_path: Option<String>,
     pub direction: String,
     pub start_x: i32,
     pub start_y: i32,
@@ -106,6 +110,12 @@ pub struct BackResult {
     pub keyboard_was_visible: Option<bool>,
     pub keyboard_hidden: bool,
     pub back_sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_activity_after: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +251,13 @@ pub struct UiManager {
     pub settle_interval: Duration,
     pub tap_clickable_ancestor: bool,
     pub text_verify: bool,
+    /// Opt-in raw tap dispatch for visible but non-clickable nodes. Default
+    /// false: selector taps fail closed with E_ELEMENT_NOT_ACTIONABLE instead
+    /// of silently tapping a label and reporting success.
+    pub allow_non_clickable: bool,
+    /// When true, dumps are checked against the current foreground package
+    /// and a persistent mismatch is E_HIERARCHY_STALE instead of a stale tree.
+    pub verify_hierarchy_freshness: bool,
 }
 
 impl UiManager {
@@ -259,12 +276,25 @@ impl UiManager {
             settle_interval,
             tap_clickable_ancestor,
             text_verify,
+            allow_non_clickable: false,
+            verify_hierarchy_freshness: false,
         }
+    }
+
+    pub fn with_allow_non_clickable(mut self, allow: bool) -> Self {
+        self.allow_non_clickable = allow;
+        self
+    }
+
+    pub fn with_hierarchy_freshness_check(mut self, verify: bool) -> Self {
+        self.verify_hierarchy_freshness = verify;
+        self
     }
 
     pub async fn dump(&self, serial: &str) -> Result<UiHierarchy> {
         let remote = format!("/data/local/tmp/androidforge-ui-{}.xml", short_id());
         let mut last_error = None;
+        let mut stale_detail: Option<(String, String)> = None;
         let mut recovery_attempted = false;
         for attempt in 0..3 {
             let dump_output = self
@@ -323,7 +353,47 @@ impl UiManager {
                                                         None,
                                                     )
                                                     .await;
-                                                if hierarchy.nodes.is_empty() {
+                                                let stale = if self.verify_hierarchy_freshness
+                                                    && !hierarchy.nodes.is_empty()
+                                                {
+                                                    match self.adb.current_focus(serial).await {
+                                                        Some(focus)
+                                                            if focus.package
+                                                                != "com.android.systemui" =>
+                                                        {
+                                                            hierarchy
+                                                                .package_name
+                                                                .as_ref()
+                                                                .is_some_and(|package| {
+                                                                    !package.is_empty()
+                                                                        && *package != focus.package
+                                                                })
+                                                                .then(|| {
+                                                                    (
+                                                                        hierarchy
+                                                                            .package_name
+                                                                            .clone()
+                                                                            .unwrap_or_default(),
+                                                                        focus.package.clone(),
+                                                                    )
+                                                                })
+                                                        }
+                                                        _ => None,
+                                                    }
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some((hierarchy_package, foreground_package)) =
+                                                    &stale
+                                                {
+                                                    stale_detail = Some((
+                                                        hierarchy_package.clone(),
+                                                        foreground_package.clone(),
+                                                    ));
+                                                    last_error = Some(format!(
+                                                        "hierarchy package {hierarchy_package} does not match foreground {foreground_package}"
+                                                    ));
+                                                } else if hierarchy.nodes.is_empty() {
                                                     // A rapid screen transition can
                                                     // produce a valid but empty
                                                     // hierarchy. Treat it as
@@ -367,7 +437,7 @@ impl UiManager {
                     .is_some_and(is_transient_uiautomator_failure);
                 if transient {
                     recovery_attempted = true;
-                    recover_uiautomator(&self.adb, serial).await;
+                    recover_uiautomator(&self.adb, serial, &remote).await;
                 }
                 tokio::time::sleep(Duration::from_millis(if transient { 750 } else { 450 })).await;
             }
@@ -381,6 +451,18 @@ impl UiManager {
                 None,
             )
             .await;
+        if let Some((hierarchy_package, foreground_package)) = stale_detail {
+            return Err(ForgeError::new(
+                ErrorCode::HierarchyStale,
+                "UI hierarchy does not match the current foreground window",
+            )
+            .with_context_string("hierarchy_package", hierarchy_package)
+            .with_context_string("foreground_package", foreground_package)
+            .with_suggestion(
+                "The dump came from a background or previous window. Retry after the screen settles, or run androidforge ui observe.",
+            )
+            .device(serial.to_string()));
+        }
         Err(ForgeError::new(
             ErrorCode::UiAutomatorUnavailable,
             "could not obtain a usable UIAutomator hierarchy",
@@ -523,7 +605,10 @@ impl UiManager {
         expected: &crate::reference::NodeExpectation,
     ) -> Result<TapResult> {
         let hierarchy = self.dump(serial).await?;
-        let node_id = expected.find(&hierarchy)?.id;
+        let node_id = expected
+            .find(&hierarchy)
+            .map_err(|error| Self::target_disappeared(error, expected))?
+            .id;
         self.tap_selection(
             serial,
             Selection {
@@ -585,7 +670,10 @@ impl UiManager {
         duration_ms: u64,
     ) -> Result<TapResult> {
         let hierarchy = self.dump(serial).await?;
-        let node_id = expected.find(&hierarchy)?.id;
+        let node_id = expected
+            .find(&hierarchy)
+            .map_err(|error| Self::target_disappeared(error, expected))?
+            .id;
         self.long_press_selection(
             serial,
             Selection {
@@ -612,7 +700,7 @@ impl UiManager {
         self.validate_point(serial, x, y, display)?;
         if !target.enabled {
             return Err(ForgeError::new(
-                ErrorCode::UiAssertionFailed,
+                ErrorCode::ElementNotActionable,
                 "the matched UI element is disabled",
             )
             .with_context(
@@ -660,6 +748,31 @@ impl UiManager {
                 Some(Duration::from_secs(15)),
                 None,
             )
+            .await?;
+        Ok(())
+    }
+
+    /// One continuous pointer stream executed device-side in a single shell
+    /// invocation: DOWN, optional hold, interpolated MOVEs, optional hold,
+    /// UP. Unlike separate host-side motionevent calls, no host latency can
+    /// turn the hold into a cancel or a slop-crossing jump.
+    pub async fn drag_touch_sequence(
+        &self,
+        serial: &str,
+        from: (i32, i32),
+        to: (i32, i32),
+        duration_ms: u64,
+        hold_before_ms: u64,
+        hold_after_ms: u64,
+        steps: u64,
+    ) -> Result<()> {
+        let script = touch_sequence_script(from, to, duration_ms, hold_before_ms, hold_after_ms, steps);
+        let total_ms = duration_ms
+            .saturating_add(hold_before_ms)
+            .saturating_add(hold_after_ms);
+        let timeout = Duration::from_millis(total_ms.saturating_add(60_000)).max(Duration::from_secs(60));
+        self.adb
+            .shell_args_with_stdin(serial, &["sh".to_string()], script.into_bytes(), Some(timeout), None)
             .await?;
         Ok(())
     }
@@ -752,7 +865,9 @@ impl UiManager {
         hide_keyboard: bool,
     ) -> Result<TextResult> {
         let hierarchy = self.dump(serial).await?;
-        let node = expected.find(&hierarchy)?;
+        let node = expected
+            .find(&hierarchy)
+            .map_err(|error| Self::target_disappeared(error, expected))?;
         if !node.editable_like() {
             return Err(ForgeError::new(
                 ErrorCode::ElementNotActionable,
@@ -910,14 +1025,29 @@ impl UiManager {
                     ErrorCode::TextVerificationFailed,
                     "the field text does not match the requested text after input",
                 )
-                .with_context_string("requested_text", text.to_string())
+                .with_context_string(
+                    "requested_text",
+                    if focused_node.password || focused_after.password {
+                        "[password]".to_string()
+                    } else {
+                        text.to_string()
+                    },
+                )
                 .with_context_string(
                     "expected_text",
-                    expected,
+                    if focused_node.password || focused_after.password {
+                        "[password]".to_string()
+                    } else {
+                        expected
+                    },
                 )
                 .with_context_string(
                     "actual_text",
-                    after_text.clone().unwrap_or_default(),
+                    if focused_node.password || focused_after.password {
+                        "[password]".to_string()
+                    } else {
+                        after_text.clone().unwrap_or_default()
+                    },
                 )
                 .with_context(
                     "focused_node",
@@ -1339,35 +1469,159 @@ impl UiManager {
         selector: Option<&Selector>,
     ) -> Result<ScrollResult> {
         let hierarchy = self.dump(serial).await?;
+        let display = self.display_size(serial, hierarchy.rotation).await;
         let selected_scrollable = if let Some(selector) = selector {
             let selection = select(hierarchy.clone(), selector)?;
             let node = selection.selected_node();
-            if node.scrollable {
+            if node.scrollable && node.visible() {
                 Some(node.clone())
+            } else if let Some(ancestor) = hierarchy
+                .clickable_ancestor(node)
+                .filter(|ancestor| ancestor.scrollable && ancestor.visible())
+            {
+                Some(ancestor.clone())
             } else {
-                hierarchy
-                    .clickable_ancestor(node)
-                    .filter(|ancestor| ancestor.scrollable)
-                    .cloned()
-                    .or_else(|| {
-                        hierarchy
-                            .nodes
-                            .iter()
-                            .filter(|candidate| candidate.scrollable && candidate.visible())
-                            .max_by_key(|candidate| candidate.bounds.area())
-                            .cloned()
+                // Fail closed: guessing the largest scrollable can scroll the
+                // underlying page and dismiss a modal sheet as a side effect.
+                let candidates = scrollable_candidates(&hierarchy);
+                let matches: Vec<UiMatch> = candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(index, candidate)| {
+                        UiMatch::from_node(&hierarchy, index, candidate)
                     })
+                    .collect();
+                return Err(ForgeError::new(
+                    ErrorCode::ElementNotActionable,
+                    "the selected element is not scrollable and has no scrollable ancestor; refusing to guess another container",
+                )
+                .with_context(
+                    "element",
+                    serde_json::to_value(UiMatch::from_node(&hierarchy, 0, node))
+                        .unwrap_or(Value::Null),
+                )
+                .with_context(
+                    "scrollable_candidates",
+                    serde_json::to_value(&matches).unwrap_or(Value::Null),
+                )
+                .with_suggestion(
+                    "Pass --ref and --expect-token for the exact scroll container from ui observe, or --index N from the candidate list.",
+                )
+                .device(serial.to_string()));
             }
         } else {
-            hierarchy
-                .nodes
-                .iter()
-                .filter(|node| node.scrollable && node.visible())
-                .max_by_key(|node| node.bounds.area())
-                .cloned()
+            let candidates = scrollable_candidates(&hierarchy);
+            match candidates.len() {
+                0 => None,
+                1 => candidates.into_iter().next(),
+                _ => {
+                    let focused: Vec<&UiNode> =
+                        candidates.iter().filter(|node| node.focused).collect();
+                    if focused.len() == 1 {
+                        focused.first().map(|node| (*node).clone())
+                    } else {
+                        let (width, height) = display.unwrap_or((1080, 2400));
+                        let centre = (width as i32 / 2, height as i32 / 2);
+                        let mut containing: Vec<&UiNode> = candidates
+                            .iter()
+                            .filter(|node| node.bounds.contains(centre.0, centre.1))
+                            .collect();
+                        containing.sort_by_key(|node| node.bounds.area());
+                        match containing.first() {
+                            Some(node) if containing.len() == 1
+                                || containing[0].bounds.area() != containing[1].bounds.area() => {
+                                Some((*node).clone())
+                            }
+                            _ => {
+                                let matches: Vec<UiMatch> = candidates
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, candidate)| {
+                                        UiMatch::from_node(&hierarchy, index, candidate)
+                                    })
+                                    .collect();
+                                let mut error = ForgeError::new(
+                                    ErrorCode::SelectorAmbiguous,
+                                    format!(
+                                        "selector matched {} scrollable containers; refusing to choose one arbitrarily",
+                                        candidates.len()
+                                    ),
+                                )
+                                .with_context(
+                                    "scrollable_candidates",
+                                    serde_json::to_value(&matches).unwrap_or(Value::Null),
+                                )
+                                .with_suggestion(
+                                    "Pass --ref and --expect-token for the exact container, or --index N from the candidate list.",
+                                );
+                                for item in &matches {
+                                    error = error.with_suggestion(format!(
+                                        "--index {}: ref={} bounds=[{},{}][{},{}] focused={}",
+                                        item.index,
+                                        item.reference.as_deref().unwrap_or("-"),
+                                        item.bounds.left,
+                                        item.bounds.top,
+                                        item.bounds.right,
+                                        item.bounds.bottom,
+                                        item.focused
+                                    ));
+                                }
+                                return Err(error.device(serial.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
         };
+        self.scroll_in_bounds(serial, direction, &hierarchy, display, selected_scrollable, None)
+            .await
+    }
+
+    /// Scroll the largest visible scrollable container (the historical
+    /// scroll-to fallback). Used only by scroll-to, where reaching the
+    /// target matters more than modal-container precision.
+    pub async fn scroll_largest(&self, serial: &str, direction: &str) -> Result<ScrollResult> {
+        let hierarchy = self.dump(serial).await?;
         let display = self.display_size(serial, hierarchy.rotation).await;
-        let (target, used_node) = if let Some(node) = selected_scrollable {
+        let selected = hierarchy
+            .nodes
+            .iter()
+            .filter(|node| node.scrollable && node.visible())
+            .max_by_key(|node| node.bounds.area())
+            .cloned();
+        self.scroll_in_bounds(serial, direction, &hierarchy, display, selected, None).await
+    }
+
+    /// Scroll inside an explicit gesture rectangle (device pixels). This is
+    /// a swipe area, unlike the ui --region node-selector filter.
+    pub async fn scroll_in_region(
+        &self,
+        serial: &str,
+        direction: &str,
+        region: Rect,
+    ) -> Result<ScrollResult> {
+        let hierarchy = self.dump(serial).await?;
+        let display = self.display_size(serial, hierarchy.rotation).await;
+        self.scroll_in_bounds(serial, direction, &hierarchy, display, None, Some(region))
+            .await
+    }
+
+    async fn scroll_in_bounds(
+        &self,
+        serial: &str,
+        direction: &str,
+        hierarchy: &UiHierarchy,
+        display: Option<(u32, u32)>,
+        selected_scrollable: Option<UiNode>,
+        target_override: Option<Rect>,
+    ) -> Result<ScrollResult> {
+        let container_ref = selected_scrollable
+            .as_ref()
+            .map(crate::selector::observation_ref);
+        let container_path = selected_scrollable.as_ref().map(|node| node.path.clone());
+        let (target, used_node) = if let Some(region) = target_override {
+            (region, false)
+        } else if let Some(node) = selected_scrollable {
             (node.bounds, true)
         } else {
             let (width, height) = display.unwrap_or((1080, 2400));
@@ -1381,6 +1635,7 @@ impl UiManager {
                 false,
             )
         };
+        let _ = hierarchy;
         let (x1, y1, x2, y2) = scroll_points(target, direction)?;
         if [x1, y1, x2, y2].iter().any(|value| *value < 0) {
             return Err(ForgeError::new(
@@ -1401,6 +1656,8 @@ impl UiManager {
             end_y: y2,
             target_bounds: target,
             used_scrollable_node: used_node,
+            container_ref,
+            container_path,
         })
     }
 
@@ -1414,7 +1671,9 @@ impl UiManager {
         expected: &crate::reference::NodeExpectation,
     ) -> Result<ScrollResult> {
         let hierarchy = self.dump(serial).await?;
-        let node = expected.find(&hierarchy)?;
+        let node = expected
+            .find(&hierarchy)
+            .map_err(|error| Self::target_disappeared(error, expected))?;
         if !node.scrollable {
             return Err(ForgeError::new(
                 ErrorCode::ElementNotActionable,
@@ -1438,6 +1697,8 @@ impl UiManager {
             .input_swipe(serial, x1 as u32, y1 as u32, x2 as u32, y2 as u32, 350)
             .await?;
         Ok(ScrollResult {
+            container_ref: Some(crate::selector::observation_ref(&node)),
+            container_path: Some(node.path.clone()),
             direction: direction.to_string(),
             start_x: x1,
             start_y: y1,
@@ -1476,7 +1737,7 @@ impl UiManager {
                 break;
             }
             last_hierarchy = Some(hierarchy);
-            let scroll = self.scroll(serial, direction, None).await?;
+            let scroll = self.scroll_largest(serial, direction).await?;
             if !scroll.used_scrollable_node {
                 notes.push("no scrollable container was found; used the display area".to_string());
             }
@@ -1499,13 +1760,28 @@ impl UiManager {
         } else {
             selector_not_found(&hierarchy, selector)
         };
+        let timed_out = started.elapsed() >= timeout;
         error = error
             .with_context_string("scroll_direction", direction)
-            .with_context_string("swipes", attempts.to_string());
+            .with_context_string("swipes", attempts.to_string())
+            .with_context("requested_max_swipes", serde_json::json!(max_swipes))
+            .with_context("effective_max_swipes", serde_json::json!(max_swipes))
+            .with_context("swipes_performed", serde_json::json!(attempts))
+            .with_context("timed_out", serde_json::json!(timed_out));
+        error = if timed_out {
+            error.with_suggestion(format!(
+                "Only {attempts} of {max_swipes} requested swipes ran before the timeout. Raise --timeout or rerun ui scroll-to; the target may still be below the fold."
+            ))
+        } else {
+            error.with_suggestion(format!(
+                "Reached --max-swipes {max_swipes} ({attempts} performed) without finding the element. Increase --max-swipes, or use ui scroll and check the visible labels."
+            ))
+        };
         Err(error)
     }
 
     pub async fn back(&self, serial: &str, hide_keyboard: bool) -> Result<BackResult> {
+        let foreground_before = self.adb.current_focus(serial).await;
         let keyboard_was_visible = self.adb.keyboard_shown(serial).await;
         let mut keyboard_hidden = false;
         if keyboard_was_visible == Some(true) {
@@ -1530,10 +1806,17 @@ impl UiManager {
             keyboard_hidden = true;
         }
         self.adb.keyevent(serial, "KEYCODE_BACK", None).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let foreground_after = self.adb.current_focus(serial).await;
         Ok(BackResult {
             keyboard_was_visible,
             keyboard_hidden,
             back_sent: true,
+            foreground_package_before: foreground_before.map(|focus| focus.package),
+            foreground_package_after: foreground_after
+                .as_ref()
+                .map(|focus| focus.package.clone()),
+            foreground_activity_after: foreground_after.and_then(|focus| focus.activity),
         })
     }
 
@@ -1555,6 +1838,31 @@ impl UiManager {
         self.adb.hide_keyboard(serial).await
     }
 
+    fn target_disappeared(
+        error: ForgeError,
+        expected: &crate::reference::NodeExpectation,
+    ) -> ForgeError {
+        if error.code() == ErrorCode::ElementRefStale {
+            ForgeError::new(
+                ErrorCode::TargetDisappeared,
+                format!(
+                    "element disappeared between observation and dispatch: path {}",
+                    expected.path
+                ),
+            )
+            .with_context_string("path", expected.path.clone())
+            .with_context(
+                "expected",
+                serde_json::to_value(expected).unwrap_or(Value::Null),
+            )
+            .with_suggestion(
+                "The screen changed since the observation. Run androidforge ui observe again and choose a fresh ref, or scroll the element into view first.",
+            )
+        } else {
+            error
+        }
+    }
+
     async fn tap_selection(&self, serial: &str, selection: Selection) -> Result<TapResult> {
         let hierarchy = &selection.hierarchy;
         let node = selection.selected_node();
@@ -1564,7 +1872,7 @@ impl UiManager {
         self.validate_point(serial, x, y, display)?;
         if !target.enabled {
             return Err(ForgeError::new(
-                ErrorCode::UiAssertionFailed,
+                ErrorCode::ElementNotActionable,
                 "the matched UI element is disabled",
             )
             .with_context(
@@ -1599,10 +1907,66 @@ impl UiManager {
             && let Some(ancestor) = hierarchy.clickable_ancestor(node)
             && ancestor.visible()
         {
-            return Ok((ancestor, Some(ancestor)));
+            if ancestor.enabled {
+                return Ok((ancestor, Some(ancestor)));
+            }
+            let enabled_actions: Vec<UiMatch> = hierarchy
+                .nodes
+                .iter()
+                .filter(|candidate| {
+                    candidate.path.starts_with(&ancestor.path)
+                        && candidate.clickable
+                        && candidate.enabled
+                        && candidate.visible()
+                })
+                .take(4)
+                .map(|candidate| UiMatch::from_node(hierarchy, 0, candidate))
+                .collect();
+            return Err(ForgeError::new(
+                ErrorCode::ElementNotActionable,
+                "the clickable ancestor of the matched element is disabled",
+            )
+            .with_context(
+                "element",
+                serde_json::to_value(UiMatch::from_node(hierarchy, 0, node))
+                    .unwrap_or(Value::Null),
+            )
+            .with_context(
+                "ancestor",
+                serde_json::to_value(UiMatch::from_node(hierarchy, 0, ancestor))
+                    .unwrap_or(Value::Null),
+            )
+            .with_context(
+                "enabled_actions",
+                serde_json::to_value(&enabled_actions).unwrap_or(Value::Null),
+            )
+            .with_suggestion(
+                "Target an enabled action directly, or wait until the ancestor is enabled. AndroidForge will not tap a disabled ancestor.",
+            ));
+        }
+        // An editable field is actionable by definition: tapping its centre
+        // focuses it (this is how ui text reaches its target). Many
+        // EditText/TextField nodes report clickable=false with no clickable
+        // ancestor, so fail-closed tap logic must not reject them here.
+        if node.visible() && node.enabled && node.editable_like() {
+            return Ok((node, None));
+        }
+        if node.visible() && self.allow_non_clickable {
+            return Ok((node, None));
         }
         if node.visible() {
-            return Ok((node, None));
+            return Err(ForgeError::new(
+                ErrorCode::ElementNotActionable,
+                "the matched element is not clickable and has no clickable ancestor; refusing a silent no-op tap",
+            )
+            .with_context(
+                "element",
+                serde_json::to_value(UiMatch::from_node(hierarchy, 0, node))
+                    .unwrap_or(Value::Null),
+            )
+            .with_suggestion(
+                "Target the clickable ancestor or control (for example --clickable), or pass --allow-non-clickable to dispatch a raw coordinate tap on the label anyway.",
+            ));
         }
         Err(ForgeError::new(
             ErrorCode::SelectorNotFound,
@@ -1701,7 +2065,7 @@ impl UiManager {
             "focused_nodes",
             serde_json::to_value(last_focused).unwrap_or(Value::Null),
         )
-        .with_suggestion("Tap the intended field first, or pass --selector with --text.")
+        .with_suggestion("Tap the field first (androidforge ui tap --role edit_text), pass a selector to ui text, or retry with --focus-first and a selector such as --role edit_text.")
         .with_suggestion("Run `androidforge ui dump` and inspect the focused node.")
         .with_suggestion(
             "The soft keyboard may be hidden or the field may use nonstandard semantics.",
@@ -1961,6 +2325,48 @@ fn texts_visible_in(hierarchy: &UiHierarchy, texts: &[String]) -> Vec<UiMatch> {
     matches
 }
 
+fn touch_sequence_script(
+    from: (i32, i32),
+    to: (i32, i32),
+    duration_ms: u64,
+    hold_before_ms: u64,
+    hold_after_ms: u64,
+    steps: u64,
+) -> String {
+    fn sleep_line(ms: u64) -> String {
+        format!("sleep {}.{:03}", ms / 1000, ms % 1000)
+    }
+    let steps = steps.max(1);
+    let per_step_ms = (duration_ms / steps).max(1);
+    let mut lines = vec![format!("input motionevent DOWN {} {}", from.0, from.1)];
+    if hold_before_ms > 0 {
+        lines.push(sleep_line(hold_before_ms));
+    }
+    for step in 1..=steps {
+        let x = from.0 as i64 + (to.0 as i64 - from.0 as i64) * step as i64 / steps as i64;
+        let y = from.1 as i64 + (to.1 as i64 - from.1 as i64) * step as i64 / steps as i64;
+        lines.push(format!("input motionevent MOVE {x} {y}"));
+        if step < steps {
+            lines.push(sleep_line(per_step_ms));
+        }
+    }
+    if hold_after_ms > 0 {
+        lines.push(sleep_line(hold_after_ms));
+    }
+    lines.push(format!("input motionevent UP {} {}", to.0, to.1));
+    lines.join("
+")
+}
+
+fn scrollable_candidates(hierarchy: &UiHierarchy) -> Vec<UiNode> {
+    hierarchy
+        .nodes
+        .iter()
+        .filter(|node| node.scrollable && node.visible())
+        .cloned()
+        .collect()
+}
+
 fn scroll_points(bounds: Rect, direction: &str) -> Result<(i32, i32, i32, i32)> {
     let width = bounds.width();
     let height = bounds.height();
@@ -2004,10 +2410,12 @@ fn is_transient_uiautomator_failure(message: &str) -> bool {
                 || lower.contains("not responding")))
 }
 
-async fn recover_uiautomator(adb: &AdbClient, serial: &str) {
-    // Best effort: a killed or wedged uiautomator helper is process-local to
-    // this session's device. Android's toolbox pkill is available on all
-    // supported API levels.
+async fn recover_uiautomator(adb: &AdbClient, serial: &str, remote_path: &str) {
+    // Best effort, narrowly targeted: kill only the wedged dump invocation
+    // this call started (its remote XML path is unique per dump), never every
+    // uiautomator process on the device - a blanket pkill would kill other
+    // sessions' in-flight dumps without any consent gate.
+    let pattern = format!("uiautomator dump {remote_path}");
     let _ = adb
         .shell_args(
             serial,
@@ -2015,7 +2423,7 @@ async fn recover_uiautomator(adb: &AdbClient, serial: &str) {
                 "pkill".to_string(),
                 "-9".to_string(),
                 "-f".to_string(),
-                "uiautomator".to_string(),
+                pattern,
             ],
             Some(Duration::from_secs(5)),
             None,
@@ -2045,6 +2453,20 @@ mod tests {
         assert!(!is_transient_uiautomator_failure(
             "uiautomator: executable not found"
         ));
+    }
+
+    #[test]
+    fn touch_sequence_holds_before_moving_in_one_stream() {
+        let script = touch_sequence_script((100, 200), (300, 400), 800, 400, 100, 4);
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines[0], "input motionevent DOWN 100 200");
+        assert_eq!(lines[1], "sleep 0.400");
+        assert_eq!(lines.last().unwrap(), &"input motionevent UP 300 400");
+        let down = script.find("DOWN").unwrap();
+        let hold = script.find("sleep 0.400").unwrap();
+        let first_move = script.find("MOVE").unwrap();
+        assert!(down < hold && hold < first_move, "{script}");
+        assert!(script.contains("sleep 0.100"), "{script}");
     }
 
     #[test]

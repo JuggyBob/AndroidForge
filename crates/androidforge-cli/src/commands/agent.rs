@@ -661,6 +661,7 @@ async fn test(cli: &Cli, args: &AgentTestArgs) -> Result<CommandSuccess> {
                         profile: args.profile.clone(),
                         ttl: args.ttl.clone(),
                         port: args.port,
+                        gpu: None,
                         headless: true,
                         snapshot_save: false,
                         wait: false,

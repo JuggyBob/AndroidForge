@@ -849,6 +849,81 @@ pub(crate) async fn install(ctx: &CliContext, args: &AppInstallArgs) -> Result<C
 
 /// CLI entry point. The confirmation flags are global so agent-driven installs
 /// keep constructing `AppInstallArgs` unchanged; only this entry point opts in.
+#[derive(Default)]
+struct OemWatchState {
+    saw_installer_surface: bool,
+    foreground_package: Option<String>,
+    dialog_text: String,
+    attempts: u32,
+    tapped: Option<OemConfirmationResult>,
+}
+
+/// Poll for an OEM confirmation dialog while an install attempt is still
+/// streaming, and tap an unambiguous confirm button through the audited UI
+/// path. Runs until cancelled (install finished) or a decision is made.
+async fn watch_oem_install_confirmation_during_install(
+    ui: UiManager,
+    serial: String,
+    options: OemInstallConfirmationOptions,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shared: std::sync::Arc<std::sync::Mutex<OemWatchState>>,
+) {
+    let started = Instant::now();
+    let mut tracker = OemConfirmationTracker::new();
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        match ui.dump(&serial).await {
+            Ok(hierarchy) => {
+                let snapshot = snapshot_from_hierarchy(&hierarchy);
+                if let Ok(mut state) = shared.lock() {
+                    if snapshot_is_installer_surface(&snapshot) {
+                        state.saw_installer_surface = true;
+                    }
+                    if snapshot.foreground_package.is_some() {
+                        state.foreground_package = snapshot.foreground_package.clone();
+                    }
+                    if !snapshot.dialog_text.is_empty() {
+                        state.dialog_text = snapshot.dialog_text.clone();
+                    }
+                    state.attempts = tracker.attempts + 1;
+                }
+                match tracker.observe(snapshot.clone(), &options, started.elapsed(), false) {
+                    OemDialogDecision::Confirm(index) => {
+                        let tapped = async {
+                            let button = snapshot.buttons.get(index)?.clone();
+                            let node = hierarchy.nodes.iter().find(|node| node.path == button.path)?;
+                            let expected = NodeExpectation::from_node(node);
+                            let tap = ui.tap_expected(&serial, &expected).await.ok()?;
+                            Some(OemConfirmationResult::confirmed(
+                                button.label,
+                                tap.tap_x,
+                                tap.tap_y,
+                                started.elapsed(),
+                                tracker.attempts,
+                            ))
+                        }
+                        .await;
+                        if let Ok(mut state) = shared.lock() {
+                            state.tapped = tapped;
+                        }
+                        break;
+                    }
+                    OemDialogDecision::Failed(_) => break,
+                    OemDialogDecision::Pending => {}
+                }
+            }
+            Err(_) => {
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(options.poll_interval.max(Duration::from_millis(1000))).await;
+    }
+}
+
 pub(crate) async fn install_with_confirmation(
     cli: &Cli,
     ctx: &CliContext,
@@ -857,7 +932,7 @@ pub(crate) async fn install_with_confirmation(
     // Without the opt-in flag this is a plain, unchanged install. The OEM
     // confirmation path only engages after an install actually fails with a
     // restricted-user/vendor-prompt signature, and it never bypasses the
-    // Risk::Install gate enforced by `install_request`.
+    // Risk::Install gate enforced by install_request.
     if !cli.wait_for_confirmation {
         return install_request(ctx, &InstallRequest::from_args(args)).await;
     }
@@ -867,18 +942,72 @@ pub(crate) async fn install_with_confirmation(
         timeout: ctx.parse_timeout(cli.confirmation_timeout.as_deref(), 15)?,
         poll_interval: Duration::from_millis(400),
     };
+    // Watch for the OEM dialog concurrently with the install stream. Some
+    // skins (MIUI) answer the pending install session as cancelled almost
+    // immediately after showing AdbInstallActivity, so polling only after
+    // the failure returns is too late: the dialog must be tapped while the
+    // install is still pending.
+    let session = ctx.load_session(true)?;
+    let device = ctx.resolve_device(session.as_ref()).await?;
+    let serial = device.serial.clone();
+    let ui = ctx.ui_manager()?;
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch_state = std::sync::Arc::new(std::sync::Mutex::new(OemWatchState::default()));
+    let watcher = tokio::spawn(watch_oem_install_confirmation_during_install(
+        ui.clone(),
+        serial.clone(),
+        options.clone(),
+        cancelled.clone(),
+        watch_state.clone(),
+    ));
     let first = install_request(ctx, &InstallRequest::from_args(args)).await;
+    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher).await;
+    let watched_tap = watch_state
+        .lock()
+        .map(|state| state.tapped.clone())
+        .unwrap_or_default();
     let error = match first {
-        Ok(success) => return Ok(success),
+        Ok(mut success) => {
+            if let Some(confirmation) = &watched_tap {
+                let metadata = serde_json::to_value(confirmation).unwrap_or(serde_json::Value::Null);
+                if let Some(object) = success.result.as_object_mut() {
+                    object.insert("oem_confirmation".to_string(), metadata);
+                }
+            }
+            return Ok(success);
+        }
         Err(error) => error,
     };
     if !install_error_needs_oem_confirmation(&error) {
         return Err(error);
     }
-    let session = ctx.load_session(true)?;
-    let device = ctx.resolve_device(session.as_ref()).await?;
-    let serial = device.serial.clone();
-    let ui = ctx.ui_manager()?;
+    // The concurrent watcher already tapped the dialog: spend the one retry.
+    if let Some(confirmation) = watched_tap.clone() {
+        return retry_install_after_confirmation(ctx, args, confirmation).await;
+    }
+    // The watcher saw an installer surface but could not tap it (no button
+    // exposed to UIAutomator): fail typed, naming the foreground component,
+    // instead of a misleading generic policy error.
+    let unsupported = watch_state.lock().ok().and_then(|state| {
+        if state.saw_installer_surface {
+            Some(OemConfirmationFailure {
+                reason: "confirmation_unsupported",
+                foreground_package: state.foreground_package.clone(),
+                dialog_text: state.dialog_text.clone(),
+                candidates: Vec::new(),
+                elapsed_ms: 0,
+                attempts: state.attempts,
+                last_error: None,
+                cause: None,
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(failure) = unsupported {
+        return Err(failure.into_error(&install_error_text(&error), &serial));
+    }
     let confirmation = handle_oem_install_confirmation(&ui, &serial, &options, &error).await?;
     if confirmation.outcome != "confirmed" {
         return Err(error.with_context(
@@ -886,6 +1015,14 @@ pub(crate) async fn install_with_confirmation(
             serde_json::to_value(&confirmation).unwrap_or(serde_json::Value::Null),
         ));
     }
+    retry_install_after_confirmation(ctx, args, confirmation).await
+}
+
+async fn retry_install_after_confirmation(
+    ctx: &CliContext,
+    args: &AppInstallArgs,
+    confirmation: OemConfirmationResult,
+) -> Result<CommandSuccess> {
     // A successful confirmation buys exactly one retry. A second failure is
     // surfaced as-is, with the confirmation metadata attached for diagnosis.
     let retry = install_request(ctx, &InstallRequest::from_args(args)).await;
@@ -1180,6 +1317,9 @@ const OEM_DENIAL_BUTTONS: &[&str] = &[
     "reject",
     "don't allow",
     "do not allow",
+    "don't install",
+    "do not install",
+    "not now",
     "取消",
     "拒绝",
     "不允许",
@@ -1194,6 +1334,11 @@ const OEM_DIALOG_MARKERS: &[&str] = &[
     "permission",
     "权限",
     "unknown source",
+    "adbinstallactivity",
+    "permcenter",
+    "usb install",
+    "install via usb",
+    "allow installation via usb",
     "未知来源",
     "allow",
     "允许",
@@ -1255,6 +1400,11 @@ pub(crate) struct OemDialogButton {
 pub(crate) struct OemDialogSnapshot {
     /// Exact UI strings from the hierarchy, joined with newlines in node order.
     pub dialog_text: String,
+    /// Foreground hierarchy package, when known. MIUI's AdbInstallActivity
+    /// lives in com.miui.securitycenter, which matters when UIAutomator
+    /// exposes few or no labelled nodes for the dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package: Option<String>,
     /// Every visible, actionable labelled node, in hierarchy order.
     pub buttons: Vec<OemDialogButton>,
 }
@@ -1272,6 +1422,7 @@ pub(crate) enum OemDialogDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OemConfirmationFailure {
     pub reason: &'static str,
+    pub foreground_package: Option<String>,
     pub dialog_text: String,
     pub candidates: Vec<OemDialogButton>,
     pub elapsed_ms: u64,
@@ -1286,6 +1437,8 @@ impl OemConfirmationFailure {
         // is a command failure. Both codes already exist in the contract.
         let code = if self.reason == "confirmation_tap_failed" {
             ErrorCode::CommandFailed
+        } else if self.reason == "confirmation_unsupported" {
+            ErrorCode::InstallConfirmationUnsupported
         } else {
             ErrorCode::InstallFailed
         };
@@ -1307,8 +1460,14 @@ impl OemConfirmationFailure {
             "Pass --wait-for-confirmation and --confirm-text <label> when the device uses a different confirm label.",
         )
         .with_suggestion(
+            "If an OEM confirmation activity is visible but no button is exposed to UIAutomator, use the staged fallback: adb push the APK to /data/local/tmp/, tap the on-device Install button, then pm install -r -i com.android.shell <path>, then androidforge app verify-installed.",
+        )
+        .with_suggestion(
             "Inspect the dialog with `androidforge ui dump` and keep the device screen unlocked during installation.",
         );
+        if let Some(package) = self.foreground_package.clone() {
+            error = error.with_context_string("foreground_package", package);
+        }
         if let Some(last_error) = self.last_error {
             error = error.with_context_string("last_error", last_error);
         }
@@ -1371,7 +1530,9 @@ impl OemConfirmationTracker {
             return self.fail("confirmation_auto_denied", snapshot, elapsed, None);
         }
         if timed_out {
-            let reason = if self.saw_dialog {
+            let reason = if snapshot_is_installer_surface(&snapshot) {
+                "confirmation_unsupported"
+            } else if self.saw_dialog {
                 "confirm_button_not_found"
             } else {
                 "confirmation_dialog_timeout"
@@ -1397,6 +1558,7 @@ impl OemConfirmationTracker {
     ) -> OemDialogDecision {
         let failure = OemConfirmationFailure {
             reason,
+            foreground_package: snapshot.foreground_package.clone(),
             dialog_text: snapshot.dialog_text.clone(),
             candidates: snapshot.buttons.clone(),
             elapsed_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
@@ -1425,21 +1587,62 @@ fn matching_confirm_buttons(
             .map(|label| label.to_lowercase())
             .collect();
     }
+    // Denial-labelled buttons are never confirm candidates, even when their
+    // label contains a confirm needle (for example don't install contains
+    // install). Exact matches win over substring matches.
+    let is_denial = |label: &str| {
+        OEM_DENIAL_BUTTONS
+            .iter()
+            .any(|marker| label == *marker || label.contains(marker))
+    };
+    let exact: Vec<usize> = snapshot
+        .buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, button)| {
+            let label = button.label.to_lowercase();
+            !is_denial(&label) && needles.iter().any(|needle| label == *needle)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
     snapshot
         .buttons
         .iter()
         .enumerate()
         .filter(|(_, button)| {
             let label = button.label.to_lowercase();
-            needles
-                .iter()
-                .any(|needle| label == needle.as_str() || label.contains(needle.as_str()))
+            !is_denial(&label)
+                && needles
+                    .iter()
+                    .any(|needle| label.contains(needle.as_str()))
         })
         .map(|(index, _)| index)
         .collect()
 }
 
+fn snapshot_is_installer_surface(snapshot: &OemDialogSnapshot) -> bool {
+    let package = snapshot
+        .foreground_package
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if package.contains("securitycenter")
+        || package.contains("packageinstaller")
+        || package.contains("permissioncontroller")
+    {
+        return true;
+    }
+    let lower = snapshot.dialog_text.to_ascii_lowercase();
+    lower.contains("adbinstallactivity") || lower.contains("permcenter.install")
+}
+
 fn looks_like_oem_dialog(snapshot: &OemDialogSnapshot) -> bool {
+    if snapshot_is_installer_surface(snapshot) {
+        return true;
+    }
     let lower = snapshot.dialog_text.to_lowercase();
     OEM_DIALOG_MARKERS
         .iter()
@@ -1463,6 +1666,13 @@ fn snapshot_from_hierarchy(hierarchy: &UiHierarchy) -> OemDialogSnapshot {
         if let Some(description) = &node.content_desc {
             lines.push(description.clone());
         }
+        if let Some(resource_id) = &node.resource_id {
+            lines.push(format!(
+                "{} {}",
+                node.class.as_deref().unwrap_or_default(),
+                resource_id
+            ));
+        }
         let label = node.text.clone().or_else(|| node.content_desc.clone());
         if let Some(label) = label
             && node.visible()
@@ -1477,6 +1687,7 @@ fn snapshot_from_hierarchy(hierarchy: &UiHierarchy) -> OemDialogSnapshot {
     }
     OemDialogSnapshot {
         dialog_text: lines.join("\n"),
+        foreground_package: hierarchy.package_name.clone(),
         buttons,
     }
 }
@@ -1589,6 +1800,7 @@ pub(crate) async fn handle_oem_install_confirmation(
                         let Some(button) = snapshot.buttons.get(index).cloned() else {
                             return Err(OemConfirmationFailure {
                                 reason: "confirmation_button_stale",
+                                foreground_package: snapshot.foreground_package.clone(),
                                 dialog_text: snapshot.dialog_text,
                                 candidates: snapshot.buttons,
                                 elapsed_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
@@ -1603,6 +1815,7 @@ pub(crate) async fn handle_oem_install_confirmation(
                         else {
                             return Err(OemConfirmationFailure {
                                 reason: "confirmation_button_stale",
+                                foreground_package: snapshot.foreground_package.clone(),
                                 dialog_text: snapshot.dialog_text,
                                 candidates: snapshot.buttons,
                                 elapsed_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
@@ -1629,6 +1842,7 @@ pub(crate) async fn handle_oem_install_confirmation(
                             Err(error) => {
                                 return Err(OemConfirmationFailure {
                                     reason: "confirmation_tap_failed",
+                                    foreground_package: snapshot.foreground_package.clone(),
                                     dialog_text: snapshot.dialog_text,
                                     candidates: snapshot.buttons,
                                     elapsed_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
@@ -1650,6 +1864,9 @@ pub(crate) async fn handle_oem_install_confirmation(
                 if timed_out {
                     return Err(OemConfirmationFailure {
                         reason: "ui_hierarchy_unavailable",
+                        foreground_package: tracker
+                            .last_snapshot()
+                            .and_then(|snapshot| snapshot.foreground_package.clone()),
                         dialog_text: tracker
                             .last_snapshot()
                             .map(|snapshot| snapshot.dialog_text.clone())
@@ -3000,6 +3217,7 @@ mod tests {
     fn dialog(text: &str, buttons: &[(&str, &str)]) -> OemDialogSnapshot {
         OemDialogSnapshot {
             dialog_text: text.to_string(),
+            foreground_package: None,
             buttons: buttons
                 .iter()
                 .map(|(label, path)| OemDialogButton {

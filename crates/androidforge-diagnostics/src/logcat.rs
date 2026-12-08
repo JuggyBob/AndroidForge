@@ -48,6 +48,10 @@ pub struct LogcatPeek {
     pub notes: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogcatCapture {
     pub schema_version: u32,
@@ -62,6 +66,11 @@ pub struct LogcatCapture {
     pub started_at: String,
     pub max_seconds: u64,
     pub max_bytes: u64,
+    /// Whether stop finalizes and clears the active run pointer. False when
+    /// the capture was started inside a caller-owned run (--run), which stop
+    /// must leave running. Legacy state files default to true.
+    #[serde(default = "default_true")]
+    pub finalize_on_stop: bool,
     pub status: String,
     /// `max_bytes` or `timeout` when the bounded capture already completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -632,6 +641,7 @@ impl LogcatStream {
         trace: bool,
         max_seconds: u64,
         max_bytes: usize,
+        finalize_on_stop: bool,
     ) -> Result<LogcatCapture> {
         if self.load(session_id)?.is_some() {
             return Err(ForgeError::new(
@@ -704,6 +714,7 @@ impl LogcatStream {
             started_at: now_rfc3339(),
             max_seconds,
             max_bytes: max_bytes as u64,
+            finalize_on_stop,
             status,
             completed_reason,
         };

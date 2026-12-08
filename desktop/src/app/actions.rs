@@ -566,7 +566,7 @@ impl App {
                 self.update.repair_message = Some(format!("Installing CLI {version}..."));
                 self.spawn_event(ctx, move || {
                     AppEvent::CliUpdateInstalled(
-                        update::install_staged_cli(&staged, &target)
+                        update::install_staged_cli(&staged, &target, &version)
                             .map(|backup| {
                                 format!(
                                     "CLI {version} installed. Previous executable kept at {}.",

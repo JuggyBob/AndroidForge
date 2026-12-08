@@ -29,7 +29,8 @@ pub use instrumentation::{InstrumentationResult, run_instrumentation};
 pub use maestro::{MaestroResult, run_maestro};
 pub use scenario::{
     AssertSpec, AuditedOperation, BoundsRelation, ColorExpectation, FlakeSummary, IterationResult,
-    PlannedStep, SCENARIO_VERSION, ScenarioConsent, ScenarioExecutor, ScenarioManifest,
+    MAX_SCENARIO_REPEAT_COUNT, PlannedStep, SCENARIO_VERSION, ScenarioConsent, ScenarioExecutor,
+    ScenarioManifest,
     ScenarioPlan, ScenarioRepeat, ScenarioRunOptions, ScenarioRunResult, ScenarioStep,
     ScenarioSummary, SelectorSpec, StepContext, StepErrorPolicy, StepOutcome, StepRecord,
     UNSAFE_STEP_KINDS, load_scenario, parse_scenario_text, plan_scenario, run_scenario, summarize,

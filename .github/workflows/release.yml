@@ -12,8 +12,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: verify-workspace
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests before releasing
+        run: cargo test --workspace
+
   release:
     name: release-windows
+    needs: verify
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,8 +116,8 @@ jobs:
           $toolCount = @($tools.tools).Count
           if ($toolCount -ne 221) { throw "MCP schema has $toolCount tools, expected 221" }
 
-          $schemas = @(Get-ChildItem schema -Filter *.json).Count
-          if ($schemas -ne 38) { throw "schema/ has $schemas JSON files, expected 38" }
+          $schemas = @(Get-ChildItem crates/androidforge-schemas/schema -Filter *.json).Count
+          if ($schemas -ne 38) { throw "crates/androidforge-schemas/schema has $schemas JSON files, expected 38" }
           Write-Host "Catalog drift check passed: $commands commands, $toolCount tools, $schemas schemas"
 
       - name: Package portable ZIP, installer and checksums

@@ -456,7 +456,11 @@ impl UiMatch {
             index,
             node_id: node.id,
             path: node.path.clone(),
-            text: node.text.clone(),
+            text: if node.password {
+                node.text.as_ref().map(|_| "[password]".to_string())
+            } else {
+                node.text.clone()
+            },
             content_desc: node.content_desc.clone(),
             resource_id: node.resource_id.clone(),
             class: node.class.clone(),
@@ -645,6 +649,15 @@ pub fn select(hierarchy: UiHierarchy, selector: &Selector) -> Result<Selection> 
             if let Some(reference) = &item.reference {
                 details.push(format!("ref={reference}"));
             }
+            details.push(format!(
+                "bounds=[{},{}][{},{}]",
+                item.bounds.left, item.bounds.top, item.bounds.right, item.bounds.bottom
+            ));
+            details.push(format!("clickable={}", item.clickable));
+            if let Some(parent_clickable) = item.parent_clickable {
+                details.push(format!("parent_clickable={parent_clickable}"));
+            }
+            details.push(format!("focused={}", item.focused));
             let suffix = if details.is_empty() {
                 String::new()
             } else {

@@ -673,8 +673,14 @@ fn classify_remote_identity(
         return RemoteIdentity::Mismatch;
     }
     match name {
-        Some(name) if name == "screenrecord" || name.rsplit('/').next() == Some("screenrecord") => {
-            RemoteIdentity::Verified
+        // A bare process name is not proof: PIDs are reused, and another
+        // process can be named screenrecord. Without cmdline evidence the
+        // identity is unknown and the caller must skip the signal. A
+        // positively different name is a mismatch.
+        Some(name)
+            if name == "screenrecord" || name.rsplit('/').next() == Some("screenrecord") =>
+        {
+            RemoteIdentity::Unknown
         }
         Some(_) => RemoteIdentity::Mismatch,
         None => RemoteIdentity::Unknown,
@@ -772,7 +778,7 @@ mod tests {
         );
         assert_eq!(
             classify_remote_identity(None, Some("screenrecord"), path),
-            RemoteIdentity::Verified
+            RemoteIdentity::Unknown
         );
         assert_eq!(
             classify_remote_identity(None, Some("sh"), path),

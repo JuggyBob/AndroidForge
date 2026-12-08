@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 fn schema_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
-        .join("..")
+        .join("androidforge-schemas")
         .join("schema")
 }
 
@@ -840,6 +840,30 @@ fn e2_fixture_state_and_mock_scenario_payloads_match_their_schemas() {
     assert!(
         apply_tool["inputSchema"]["properties"]["confirm"].is_object(),
         "fixture apply MCP schema must require explicit confirm"
+    );
+}
+
+#[test]
+fn every_schema_file_on_disk_is_registered() {
+    let temp = temp_project();
+    let listed = run_json(temp.path(), &["schema", "list", "--json"]);
+    let registered: std::collections::BTreeSet<String> = listed["result"]["schemas"]
+        .as_array()
+        .expect("schemas")
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../androidforge-schemas/schema");
+    let mut on_disk = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).expect("schema dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".json") {
+            on_disk.insert(name);
+        }
+    }
+    assert_eq!(
+        registered, on_disk,
+        "schema/ files and the embedded registry diverged; register every schema file in doctor.rs schema_files()"
     );
 }
 

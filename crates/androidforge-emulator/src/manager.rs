@@ -23,6 +23,7 @@ pub struct StartedEmulator {
     pub headless: bool,
     pub args: Vec<String>,
     pub log_path: String,
+    pub stderr_log_path: String,
     pub device: Device,
 }
 
@@ -57,6 +58,14 @@ pub struct EmulatorStatus {
     /// sufficient. Never contains a fabricated measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_log_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_stderr_tail: Option<String>,
 }
 
 /// Read-only host capacity snapshot used by status warnings. Unknown values
@@ -79,6 +88,7 @@ impl CapacitySnapshot {
 pub struct StatusContext<'a> {
     pub owner: Option<&'a str>,
     pub session_id: Option<&'a str>,
+    pub log_dir: Option<&'a Path>,
     /// Configured AVD RAM in MiB, when known.
     pub avd_ram_mb: Option<u32>,
     pub capacity: Option<&'a CapacitySnapshot>,
@@ -308,6 +318,7 @@ impl EmulatorManager {
                                 headless,
                                 args,
                                 log_path: log_path.to_string_lossy().into_owned(),
+                                stderr_log_path: err_path.to_string_lossy().into_owned(),
                                 device,
                             });
                         }
@@ -453,6 +464,26 @@ impl EmulatorManager {
                     .find(|line| !line.is_empty() && *line != "OK" && *line != "KO")
                     .map(str::to_string)
             });
+        let (log_path, stderr_log_path, emulator_log_tail, emulator_stderr_tail) =
+            match (context.log_dir, metadata.console_port) {
+                (Some(log_dir), Some(port)) => {
+                    let log_path = self.log_path_for(log_dir, port);
+                    let stderr_path = log_dir.join(format!("emulator-{port}.stderr.log"));
+                    let tail = |path: &Path| {
+                        let text = read_log_tail(path, 60);
+                        let trimmed = text.trim();
+                        (!trimmed.is_empty())
+                            .then(|| truncate(trimmed, 3000).to_string())
+                    };
+                    (
+                        Some(log_path.to_string_lossy().into_owned()),
+                        Some(stderr_path.to_string_lossy().into_owned()),
+                        tail(&log_path),
+                        tail(&stderr_path),
+                    )
+                }
+                _ => (None, None, None, None),
+            };
         Ok(EmulatorStatus {
             serial: serial.to_string(),
             avd,
@@ -469,6 +500,10 @@ impl EmulatorManager {
             owner: metadata.owner,
             session_id: metadata.session_id,
             capacity_warning: metadata.capacity_warning,
+            log_path,
+            stderr_log_path,
+            emulator_log_tail,
+            emulator_stderr_tail,
         })
     }
 
@@ -764,6 +799,7 @@ mod tests {
         let context = StatusContext {
             owner: Some("agent-a"),
             session_id: Some("ses-1"),
+            log_dir: None,
             avd_ram_mb: Some(2048),
             capacity: Some(&capacity),
         };
@@ -817,6 +853,10 @@ mod tests {
             owner: Some("agent-a".to_string()),
             session_id: None,
             capacity_warning: None,
+            log_path: None,
+            stderr_log_path: None,
+            emulator_log_tail: None,
+            emulator_stderr_tail: None,
         };
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["console_port"], 5554);

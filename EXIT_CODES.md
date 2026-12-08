@@ -54,6 +54,7 @@ Pipeline-style commands may return a successful HTTP-style envelope with `status
 | `E_INSTALL_FAILED` | 6 | yes | `adb install` failed; context includes the installer output. |
 | `E_INSTALL_SIGNATURE_MISMATCH` | 6 | yes | Installed and requested APK certificates differ. AndroidForge never auto-uninstalls. |
 | `E_INSTALL_VERIFICATION_FAILED` | 6 | yes | The installed package/hash/version did not match the requested APK. |
+| `E_INSTALL_CONFIRMATION_UNSUPPORTED` | 6 | yes | An OEM install-confirmation activity was visible but no confirm button was exposed to UIAutomator. Context names the foreground component; use the staged pm-install fallback. |
 | `E_APK_INVALID` | 6 | no | The file is not a readable APK. |
 | `E_SIGNATURE_VERIFICATION_FAILED` | 7 | no | APK signature verification failed. |
 | `E_SELECTOR_NOT_FOUND` | 7 | yes | No UI node matched the selector, or `ui clear` had no focused editable field. |
@@ -76,7 +77,10 @@ Pipeline-style commands may return a successful HTTP-style envelope with `status
 | `E_ELEMENT_REF_UNKNOWN` | 4 | yes | The element ref is not part of the specified observation token. Re-observe. |
 | `E_ELEMENT_REF_STALE` | 4 | yes | The referenced node path no longer exists or the observation expired. Never falls back to text/coordinates. |
 | `E_ELEMENT_IDENTITY_CHANGED` | 4 | yes | The node at the path changed class/text/bounds/state. Re-observe and choose a new ref. |
-| `E_ELEMENT_NOT_ACTIONABLE` | 7 | yes | The referenced node is disabled, invisible or context-only. |
+| `E_ELEMENT_NOT_ACTIONABLE` | 7 | yes | The referenced node is disabled, invisible or context-only, or a selector tap matched a non-clickable node with no clickable ancestor. No input was sent. |
+| `E_TARGET_DISAPPEARED` | 7 | yes | The referenced element existed at observation time but was gone at dispatch time (for example a transient auto-hiding control). Re-observe and retry. |
+| `E_HIERARCHY_STALE` | 6 | yes | The UIAutomator hierarchy disagreed with the current foreground window/package after retries. Retry after the screen settles. |
+| `E_ELEMENT_OBSCURED` | 7 | yes | The matched element is covered by another window or surface and is not hittable at its centre. |
 | `E_ELEMENT_DEVICE_MISMATCH` | 4 | yes | The observation token belongs to a different device. |
 | `E_WIRELESS_ENDPOINT_INVALID` | 2 | yes | Wireless endpoint is not a specific `HOST:PORT` address. |
 | `E_WIRELESS_PAIRING_FAILED` | 4 | yes | ADB rejected or could not complete pairing. Pairing codes are never logged. |
@@ -87,6 +91,8 @@ Pipeline-style commands may return a successful HTTP-style envelope with `status
 | `E_RETRY_NOT_ALLOWED` | 2 | yes | Retries were requested for a non-read-only operation. |
 | `E_MATRIX_TARGET_INVALID` | 2 | yes | A matrix AVD/serial is unknown or not connected. |
 | `E_MATRIX_DUPLICATE_TARGET` | 2 | yes | The same matrix target was requested more than once. |
+| `E_FLAG_REQUIRES_COMPARE` | 2 | no | capture screenshot --region was passed without --compare; the region would have been silently ignored. |
+| `E_REGION_INVALID` | 2 | no | A region argument is not four device-pixel integers x1,y1,x2,y2 with x2>x1 and y2>y1. |
 | `E_LEASE_EXPIRED` | 4 | yes | A session lease is expired and requires reconciliation or renewal. Expiry never stops a device by itself. |
 | `E_ARTIFACT_WRITE_FAILED` | 9 | yes | Evidence could not be written. Check disk/path permissions. |
 | `E_CONFIG_INVALID` | 8 | no | Global or merged configuration is invalid. |
@@ -98,11 +104,13 @@ Pipeline-style commands may return a successful HTTP-style envelope with `status
 | `E_JUNIT_INVALID` | 8 | no | JUnit XML could not be parsed. |
 | `E_BUILD_COMMAND_NOT_CONFIGURED` | 8 | no | No `[build.commands]` entry matches the requested build. |
 | `E_BUILD_TIMEOUT` | 5 | yes | The configured build command exceeded its timeout. |
+| `E_INSTRUMENTATION_TIMEOUT` | 5 | yes | test instrumentation exceeded its timeout. Context includes timed_out, counts, last test, foreground activity and the persisted log. |
 | `E_BUILD_FAILED` | 6 | yes | The configured build command exited non-zero. |
 | `E_BUILD_ARTIFACT_NOT_FOUND` | 6 | yes | No APK matched the configured artifact patterns. |
 | `E_BUILD_ARTIFACT_AMBIGUOUS` | 6 | yes | Multiple APK candidates matched; narrow the artifact patterns. |
 | `E_BUILD_IDENTITY_MISMATCH` | 6 | no | The built APK identity did not match the expected package/version. |
 | `E_BUILD_OUTPUT_TOO_LARGE` | 6 | no | The build log exceeded the capture limit and was truncated. |
+| `E_BUILD_INTERRUPTED` | 130 | yes | An MCP build call was interrupted by the MCP execution limit before the CLI could finish. Context includes argv and timeout. |
 | `E_UNSUPPORTED_OPERATION` | 3 | yes | The operation is deliberately not implemented. Read the reason and alternatives. |
 | `E_PARTIAL_FAILURE` | 10 | yes | Independent work partially completed; inspect the report. |
 | `E_PERFORMANCE_REGRESSION` | 11 | no | A measured performance metric exceeded its threshold; inspect the report evidence. |

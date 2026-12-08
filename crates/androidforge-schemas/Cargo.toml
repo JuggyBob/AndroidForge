@@ -1,0 +1,15 @@
+[package]
+name = "androidforge-schemas"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Embedded JSON Schemas for AndroidForge command results"
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]

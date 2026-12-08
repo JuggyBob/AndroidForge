@@ -472,6 +472,11 @@ async fn conformance_run(ctx: &CliContext, args: &ConformanceRunArgs) -> Result<
         |run| async {
             let app = ctx.app_manager()?;
             let ui = ctx.ui_manager()?;
+            // Mirror fixture run: the Risk::Data gate above has accepted the
+            // emulator/flag decision, so declarative fixture state inside a
+            // conformance flow is allowed only under the same policy.
+            let allow_data_mutation = matches!(device.kind, DeviceKind::Emulator)
+                || ctx.risk_allowed(Risk::Data);
             let result = run_conformance(
                 &ctx.config,
                 &session,
@@ -481,6 +486,7 @@ async fn conformance_run(ctx: &CliContext, args: &ConformanceRunArgs) -> Result<
                 run,
                 flow.as_deref(),
                 ctx.yes,
+                allow_data_mutation,
                 ctx.trace,
             )
             .await?;

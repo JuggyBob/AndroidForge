@@ -97,6 +97,15 @@ impl CliRunner {
         });
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
+        // On Unix the child becomes a process-group leader (pgid == pid) so
+        // kill_process_tree can signal the whole tree with kill -TERM -<pid>.
+        // Without this, -<pid> addresses a group that was never created and
+        // timeout/cancel silently fail to kill a hung CLI.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         hide_console(&mut command);
         command
     }

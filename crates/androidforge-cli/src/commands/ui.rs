@@ -175,6 +175,7 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
         }
         UiCommand::Tap(args) => {
             validate_reference_args(&args.selector)?;
+            validate_tap_effect_args(args)?;
             if args.selector.has_ref() {
                 if args.x.is_some() || args.y.is_some() {
                     return Err(ForgeError::invalid_argument(
@@ -221,7 +222,7 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                             .or(resolved.node.resource_id.as_deref())
                             .unwrap_or("referenced element")
                             .to_string();
-                        let ui = ctx.ui_manager()?;
+                        let ui = ctx.ui_manager()?.with_allow_non_clickable(args.allow_non_clickable);
                         if receipt_requested {
                             let mut builder = receipt::ReceiptBuilder::new(
                                 "tap",
@@ -529,6 +530,22 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                     true,
                     |_run| async {
                         let ui = ctx.ui_manager()?;
+                        if args.fast {
+                            let result = tap_or_ocr(ctx, &ui, &serial, &selector, args.selector.ocr_fallback, args.allow_non_clickable)
+                                .await
+                                .map_err(|error| error.with_context("fast_path", serde_json::json!(true)))?;
+                            let mut action = serde_json::to_value(&result)?;
+                            if let Some(object) = action.as_object_mut() {
+                                object.insert("fast".to_string(), serde_json::json!(true));
+                            }
+                            return Ok(success(
+                                "ui.tap",
+                                action,
+                                format!("Tapped at ({}, {}) (fast path)\n", result.tap_x, result.tap_y),
+                            )
+                            .with_optional_session(session_id(session.as_ref()))
+                            .with_device(serial.clone()));
+                        }
                         if receipt_requested {
                             let Some(session) = session.as_ref() else {
                                 return Err(ForgeError::new(
@@ -579,6 +596,7 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                                 &serial,
                                 &selector,
                                 args.selector.ocr_fallback,
+                                args.allow_non_clickable,
                             )
                             .await
                             {
@@ -620,6 +638,28 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                                 full,
                             )
                             .await?;
+                            if args.fail_on_no_change || args.expect_effect.is_some() {
+                                let effect = value
+                                    .get("receipt")
+                                    .and_then(|receipt| receipt.get("effect"))
+                                    .and_then(|effect| effect.as_str())
+                                    .unwrap_or("unknown")
+                                    .to_string();
+                                verify_tap_effect(
+                                    args.expect_effect.as_deref(),
+                                    args.fail_on_no_change,
+                                    &effect,
+                                )
+                                .map_err(|error| {
+                                    error.with_context(
+                                        "receipt",
+                                        value
+                                            .get("receipt")
+                                            .cloned()
+                                            .unwrap_or(serde_json::Value::Null),
+                                    )
+                                })?;
+                            }
                             let after_frame =
                                 capture_named(ctx, &serial, args.capture_after.as_ref()).await?;
                             insert_named_capture(
@@ -654,10 +694,47 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                         }
                         let before_frame =
                             capture_named(ctx, &serial, args.capture_before.as_ref()).await?;
+                        let verify_effect =
+                            args.fail_on_no_change || args.expect_effect.is_some();
+                        let before_state = if verify_effect {
+                            tap_effect_state(&ui, &serial).await
+                        } else {
+                            (None, Vec::new())
+                        };
                         let result =
-                            tap_or_ocr(ctx, &ui, &serial, &selector, args.selector.ocr_fallback)
+                            tap_or_ocr(ctx, &ui, &serial, &selector, args.selector.ocr_fallback, args.allow_non_clickable)
                                 .await?;
+                        if verify_effect {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
                         let mut action = serde_json::to_value(&result)?;
+                        if verify_effect {
+                            let after_state = tap_effect_state(&ui, &serial).await;
+                            let effect = classify_tap_effect(&before_state, &after_state);
+                            verify_tap_effect(
+                                args.expect_effect.as_deref(),
+                                args.fail_on_no_change,
+                                effect,
+                            )
+                            .map_err(|error| {
+                                error.with_context(
+                                    "tap_result",
+                                    serde_json::to_value(&result)
+                                        .unwrap_or(serde_json::Value::Null),
+                                )
+                            })?;
+                            if let Some(object) = action.as_object_mut() {
+                                object.insert("effect".to_string(), serde_json::json!(effect));
+                                object.insert(
+                                    "foreground_package_before".to_string(),
+                                    serde_json::json!(before_state.0),
+                                );
+                                object.insert(
+                                    "foreground_package_after".to_string(),
+                                    serde_json::json!(after_state.0),
+                                );
+                            }
+                        }
                         insert_named_capture(
                             &mut action,
                             "before_screenshot",
@@ -1437,13 +1514,155 @@ async fn dismiss_overlays(
     .await
 }
 
+fn parse_gesture_region(value: &str) -> Result<androidforge_ui::Rect> {
+    let parts: Vec<i32> = value
+        .split(',')
+        .map(|part| part.trim().parse::<i32>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| {
+            ForgeError::new(
+                androidforge_core::error::ErrorCode::RegionInvalid,
+                "--gesture-region must be four device-pixel integers: x1,y1,x2,y2",
+            )
+        })?;
+    if parts.len() != 4 || parts[2] <= parts[0] || parts[3] <= parts[1] {
+        return Err(ForgeError::new(
+            androidforge_core::error::ErrorCode::RegionInvalid,
+            "--gesture-region needs x2>x1 and y2>y1 in x1,y1,x2,y2 form",
+        )
+        .with_suggestion("Example: --gesture-region 100,600,980,2200"));
+    }
+    Ok(androidforge_ui::Rect {
+        left: parts[0],
+        top: parts[1],
+        right: parts[2],
+        bottom: parts[3],
+    })
+}
+
+fn validate_tap_effect_args(args: &crate::cli::UiTapArgs) -> Result<()> {
+    let verification = args.fail_on_no_change || args.expect_effect.is_some();
+    if args.fast && (args.receipt || args.receipt_full) {
+        return Err(ForgeError::invalid_argument(
+            "ui tap --fast cannot be combined with --receipt; the fast path performs no before/after observation",
+        )
+        .with_suggestion("Use --fast alone for transient UI, or --receipt for effect evidence."));
+    }
+    if args.fast && verification {
+        return Err(ForgeError::invalid_argument(
+            "ui tap --fast cannot be combined with --expect-effect/--fail-on-no-change; the fast path does not observe effects",
+        ));
+    }
+    if let Some(effect) = &args.expect_effect {
+        match effect.as_str() {
+            "any" | "navigated" | "content_changed" | "dialog_appeared" | "no_change" => {}
+            other => {
+                return Err(ForgeError::invalid_argument(format!("unsupported --expect-effect '{other}'"))
+                    .with_suggestion("Use any, navigated, content_changed, dialog_appeared or no_change."));
+            }
+        }
+    }
+    if verification
+        && (args.selector.has_ref() || (args.x.is_some() && args.y.is_some()))
+        && !(args.receipt || args.receipt_full)
+    {
+        return Err(ForgeError::invalid_argument(
+            "effect verification for --ref/--x/--y taps requires --receipt",
+        )
+        .with_suggestion("Add --receipt, or verify the effect with a selector tap."));
+    }
+    Ok(())
+}
+
+fn verify_tap_effect(expected: Option<&str>, fail_on_no_change: bool, effect: &str) -> Result<()> {
+    let expected = expected.unwrap_or("any");
+    let expected_ok = match expected {
+        "any" => true,
+        "no_change" => effect == "no_visible_change",
+        "navigated" => matches!(effect, "navigated" | "package_changed"),
+        "content_changed" => matches!(
+            effect,
+            "content_changed" | "navigated" | "package_changed" | "dialog_appeared" | "dialog_disappeared"
+        ),
+        "dialog_appeared" => matches!(
+            effect,
+            "dialog_appeared" | "content_changed" | "navigated" | "package_changed"
+        ),
+        _ => false,
+    };
+    if fail_on_no_change && effect == "no_visible_change" {
+        return Err(ForgeError::new(
+            androidforge_core::error::ErrorCode::UiAssertionFailed,
+            "tap had no visible effect (--fail-on-no-change)",
+        )
+        .with_context_string("effect", effect.to_string())
+        .with_context_string("expected_effect", expected.to_string())
+        .with_suggestion("The target may be non-actionable, obscured or already gone. Inspect the screen with ui dump and consider --allow-non-clickable only for deliberate raw-coordinate taps."));
+    }
+    if !expected_ok {
+        return Err(ForgeError::new(
+            androidforge_core::error::ErrorCode::UiAssertionFailed,
+            format!("tap effect {effect} did not match --expect-effect {expected}"),
+        )
+        .with_context_string("effect", effect.to_string())
+        .with_context_string("expected_effect", expected.to_string()));
+    }
+    Ok(())
+}
+
+async fn tap_effect_state(
+    ui: &androidforge_ui::UiManager,
+    serial: &str,
+) -> (Option<String>, Vec<String>) {
+    let Ok(hierarchy) = ui.dump(serial).await else {
+        return (None, Vec::new());
+    };
+    let package = match &hierarchy.package_name {
+        Some(package) if !package.is_empty() => Some(package.clone()),
+        _ => ui
+            .adb
+            .current_focus(serial)
+            .await
+            .map(|focus| focus.package),
+    };
+    let mut labels: Vec<String> = hierarchy
+        .nodes
+        .iter()
+        .filter(|node| node.visible())
+        .filter_map(|node| node.text.clone().or_else(|| node.content_desc.clone()))
+        .filter(|label| !label.trim().is_empty())
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels.truncate(32);
+    (package, labels)
+}
+
+fn classify_tap_effect(
+    before: &(Option<String>, Vec<String>),
+    after: &(Option<String>, Vec<String>),
+) -> &'static str {
+    match (&before.0, &after.0) {
+        (Some(before_package), Some(after_package))
+            if before_package != after_package =>
+        {
+            "navigated"
+        }
+        _ if before.1 != after.1 => "content_changed",
+        _ if before.0.is_some() && after.0.is_some() => "no_visible_change",
+        _ => "unknown",
+    }
+}
 async fn tap_or_ocr(
     ctx: &CliContext,
     ui: &androidforge_ui::UiManager,
     serial: &str,
     selector: &Selector,
     ocr_fallback: bool,
+    allow_non_clickable: bool,
 ) -> Result<androidforge_ui::TapResult> {
+    let ui_owned = ui.clone().with_allow_non_clickable(allow_non_clickable);
+    let ui = &ui_owned;
     match ui.tap(serial, selector).await {
         Ok(result) => Ok(result),
         Err(error)
@@ -1653,6 +1872,14 @@ async fn text(
     args: &UiTextArgs,
 ) -> Result<CommandSuccess> {
     validate_reference_args(&args.selector)?;
+    if args.focus_first && !args.selector.has_ref() && !args.selector.has_selector() {
+        return Err(ForgeError::invalid_argument(
+            "ui text --focus-first needs a selector (or --ref) identifying the field to focus first",
+        )
+        .with_suggestion(
+            "Example: ui tap --role edit_text first, or ui text --focus-first --role edit_text with the text to type.",
+        ));
+    }
     let reference = args.selector.reference.clone();
     let token = args.selector.expect_token.clone();
     let resolved = if let (Some(reference), Some(token)) = (reference.as_deref(), token.as_deref())
@@ -1915,32 +2142,47 @@ async fn drag(
             )
             .await?;
             let steps = 12u64;
-            let step_delay = Duration::from_millis((args.duration_ms / steps).max(1));
-            ui.input_motion(&serial, "DOWN", from.0, from.1).await?;
-            if args.hold_before_ms > 0 {
-                sleep(Duration::from_millis(args.hold_before_ms)).await;
-            }
-            for step in 1..=steps {
-                let x = from.0 as i64 + (to.0 as i64 - from.0 as i64) * step as i64 / steps as i64;
-                let y = from.1 as i64 + (to.1 as i64 - from.1 as i64) * step as i64 / steps as i64;
-                ui.input_motion(&serial, "MOVE", x as i32, y as i32).await?;
-                sleep(step_delay).await;
-            }
             let mut frame = None;
-            if let Some(path) = &args.capture_mid {
-                let output = output_path(ctx, path);
-                match capture_frame(&ctx.adb()?, &serial, &output, Duration::from_secs(15)).await {
-                    Ok(captured) => frame = Some(captured),
-                    Err(error) => {
-                        let _ = ui.input_motion(&serial, "UP", to.0, to.1).await;
-                        return Err(error);
+            if args.capture_mid.is_none() {
+                // One continuous device-side pointer stream: the hold is
+                // honoured on-device with no host-latency gaps.
+                ui.drag_touch_sequence(
+                    &serial,
+                    from,
+                    to,
+                    args.duration_ms,
+                    args.hold_before_ms,
+                    args.hold_after_ms,
+                    steps,
+                )
+                .await?;
+            } else {
+                let step_delay = Duration::from_millis((args.duration_ms / steps).max(1));
+                ui.input_motion(&serial, "DOWN", from.0, from.1).await?;
+                if args.hold_before_ms > 0 {
+                    sleep(Duration::from_millis(args.hold_before_ms)).await;
+                }
+                for step in 1..=steps {
+                    let x = from.0 as i64 + (to.0 as i64 - from.0 as i64) * step as i64 / steps as i64;
+                    let y = from.1 as i64 + (to.1 as i64 - from.1 as i64) * step as i64 / steps as i64;
+                    ui.input_motion(&serial, "MOVE", x as i32, y as i32).await?;
+                    sleep(step_delay).await;
+                }
+                if let Some(path) = &args.capture_mid {
+                    let output = output_path(ctx, path);
+                    match capture_frame(&ctx.adb()?, &serial, &output, Duration::from_secs(15)).await {
+                        Ok(captured) => frame = Some(captured),
+                        Err(error) => {
+                            let _ = ui.input_motion(&serial, "UP", to.0, to.1).await;
+                            return Err(error);
+                        }
                     }
                 }
+                if args.hold_after_ms > 0 {
+                    sleep(Duration::from_millis(args.hold_after_ms)).await;
+                }
+                ui.input_motion(&serial, "UP", to.0, to.1).await?;
             }
-            if args.hold_after_ms > 0 {
-                sleep(Duration::from_millis(args.hold_after_ms)).await;
-            }
-            ui.input_motion(&serial, "UP", to.0, to.1).await?;
             let mut value = serde_json::json!({
                 "from_x": from.0,
                 "from_y": from.1,
@@ -1950,6 +2192,7 @@ async fn drag(
                 "hold_before_ms": args.hold_before_ms,
                 "hold_after_ms": args.hold_after_ms,
                 "steps": steps,
+                "continuous": args.capture_mid.is_none(),
             });
             if let Some(frame) = frame {
                 value["mid_capture"] = serde_json::to_value(frame)?;
@@ -2631,6 +2874,18 @@ async fn scroll(
     args: &UiScrollArgs,
 ) -> Result<CommandSuccess> {
     validate_reference_args(&args.selector)?;
+    let gesture_region = match &args.gesture_region {
+        Some(value) => Some(parse_gesture_region(value)?),
+        None => None,
+    };
+    if gesture_region.is_some() && args.selector.has_selector() {
+        return Err(ForgeError::invalid_argument(
+            "--gesture-region cannot be combined with selector filters; --region inside a selector is a node bounds filter, not a swipe area",
+        )
+        .with_suggestion(
+            "Use --gesture-region alone for a swipe rectangle, or --ref/--expect-token to scroll a specific container.",
+        ));
+    }
     let reference = args.selector.reference.clone();
     let token = args.selector.expect_token.clone();
     let resolved = if let (Some(reference), Some(token)) = (reference.as_deref(), token.as_deref())
@@ -2683,7 +2938,11 @@ async fn scroll(
                     )
                     .with_suggestion("Pass --session <ID> or run `androidforge session ensure`."));
                 };
-                let selector_value = reference_selector_value(&args.selector, selector.as_ref())?;
+                let selector_value = if gesture_region.is_some() {
+                    Some(serde_json::json!({"gesture_region": args.gesture_region}))
+                } else {
+                    reference_selector_value(&args.selector, selector.as_ref())?
+                };
                 let mut builder =
                     receipt::ReceiptBuilder::new("scroll", selector_value, session, device);
                 if let Some(resolved) = &resolved {
@@ -2724,7 +2983,12 @@ async fn scroll(
                         ui.scroll_expected(&serial, &args.direction, &resolved.expectation)
                             .await
                     }
-                    None => ui.scroll(&serial, &args.direction, selector.as_ref()).await,
+                    None => match gesture_region {
+                        Some(region) => {
+                            ui.scroll_in_region(&serial, &args.direction, region).await
+                        }
+                        None => ui.scroll(&serial, &args.direction, selector.as_ref()).await,
+                    },
                 };
                 let result = match result {
                     Ok(result) => result,
@@ -2778,10 +3042,15 @@ async fn scroll(
                     ui.scroll_expected(&serial, &args.direction, &resolved.expectation)
                         .await?
                 }
-                None => {
-                    ui.scroll(&serial, &args.direction, selector.as_ref())
-                        .await?
-                }
+                None => match gesture_region {
+                    Some(region) => {
+                        ui.scroll_in_region(&serial, &args.direction, region).await?
+                    }
+                    None => {
+                        ui.scroll(&serial, &args.direction, selector.as_ref())
+                            .await?
+                    }
+                },
             };
             let mut action = serde_json::to_value(&result)?;
             if let Some(resolved) = &resolved {
@@ -2829,10 +3098,24 @@ async fn scroll_to(
     reject_ref_for("ui scroll-to", &args.selector)?;
     let selector = require_selector(&args.selector)?;
     let serial = device.serial.clone();
-    let timeout = ctx.parse_timeout(
+    if args.max_swipes == 0 {
+        return Err(ForgeError::invalid_argument(
+            "ui scroll-to --max-swipes must be at least 1",
+        ));
+    }
+    let configured_timeout = ctx.parse_timeout(
         args.timeout.as_deref(),
         ctx.config.file.ui.default_timeout_secs,
     )?;
+    // Each swipe cycle needs a dump plus a swipe. Without an explicit
+    // --timeout, allow at least ~20s per requested swipe so the default
+    // timeout cannot silently cap --max-swipes at a few attempts.
+    let timeout = if args.timeout.is_none() {
+        configured_timeout
+            .max(Duration::from_secs(u64::from(args.max_swipes).saturating_mul(20)))
+    } else {
+        configured_timeout
+    };
     execute_in_run!(
         ctx,
         "ui.scroll-to",

@@ -122,6 +122,18 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
         session = None;
     }
 
+    // An explicit serial (CLI --serial or ANDROIDFORGE_SERIAL) identifies the
+    // target device even when no session exists yet. Configured defaults are
+    // only a fallback for next-action suggestions, never an override.
+    let explicit_serial = ctx.serial_arg.clone().or_else(|| {
+        std::env::var("ANDROIDFORGE_SERIAL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    });
+    let requested_serial = explicit_serial
+        .clone()
+        .or_else(|| ctx.config.file.project.default_device.clone());
+
     // Advisory signals only. They reuse persisted Session fields and the same
     // semantics as `session list/inspect/status`; no lock is created or enforced.
     let lock_serial = session
@@ -198,6 +210,23 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
             Err(error) => device_error = Some(error.body().message.clone()),
         }
     }
+    if device.is_none()
+        && session.is_none()
+        && let Some(serial) = &requested_serial
+    {
+        match ctx.adb() {
+            Ok(adb) => match adb.inspect(serial).await {
+                Ok(value) => device = Some(value),
+                Err(error) => {
+                    device_error = Some(format!(
+                        "serial {serial} is not reachable ({}); no session is active",
+                        error.body().message
+                    ));
+                }
+            },
+            Err(error) => device_error = Some(error.body().message.clone()),
+        }
+    }
     let device_value = if include("device") {
         match &device {
             Some(device) => json!({
@@ -221,7 +250,7 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
             }),
             None => json!({
                 "available": false,
-                "reason": device_error.unwrap_or_else(|| {
+                "reason": device_error.clone().unwrap_or_else(|| {
                     if session.is_some() {
                         "the session device is not reachable".to_string()
                     } else {
@@ -273,7 +302,9 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
             (None, Some(package)) => json!({
                 "available": false,
                 "package": package,
-                "reason": "no reachable device",
+                "reason": device_error.clone().unwrap_or_else(|| {
+                    "no session is active and no reachable device for the requested serial".to_string()
+                }),
             }),
             _ => json!({
                 "available": false,
@@ -374,6 +405,58 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
                 }
                 screen_value = value;
             }
+        } else if let Some(device) = &device
+            && session.is_none()
+            && explicit_serial.is_some()
+        {
+            // Sessionless snapshot for an explicitly requested serial: one
+            // fresh hierarchy dump, summarised. No observation token exists
+            // without a session, so this never fabricates refs.
+            if ctx.dry_run {
+                screen_value = json!({
+                    "available": false,
+                    "dry_run": true,
+                    "reason": "dry-run: no screen dump was taken",
+                });
+            } else {
+                match ctx.ui_manager() {
+                    Ok(ui) => match ui.dump(&device.serial).await {
+                        Ok(hierarchy) => {
+                            let visible_text: Vec<String> = hierarchy
+                                .nodes
+                                .iter()
+                                .filter(|node| node.visible())
+                                .filter_map(|node| {
+                                    node.text.clone().or_else(|| node.content_desc.clone())
+                                })
+                                .take(16)
+                                .collect();
+                            screen_value = json!({
+                                "available": true,
+                                "sessionless": true,
+                                "serial": device.serial,
+                                "package": hierarchy.package_name,
+                                "node_count": hierarchy.nodes.len(),
+                                "visible_text": visible_text,
+                            });
+                        }
+                        Err(error) => {
+                            screen_value = json!({
+                                "available": false,
+                                "sessionless": true,
+                                "reason": error.body().message,
+                            });
+                        }
+                    },
+                    Err(error) => {
+                        screen_value = json!({
+                            "available": false,
+                            "sessionless": true,
+                            "reason": error.body().message,
+                        });
+                    }
+                }
+            }
         } else {
             screen_value = json!({
                 "available": false,
@@ -432,6 +515,7 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
         &observation,
         &latest,
         &package,
+        explicit_serial.as_deref(),
     );
     let mut result = json!({
         "schema_version": 1,
@@ -560,6 +644,7 @@ fn build_next_actions(
     observation: &Option<Observation>,
     latest: &Option<androidforge_core::run::RunSummary>,
     package: &Option<String>,
+    explicit_serial: Option<&str>,
 ) -> Vec<Value> {
     let mut actions = Vec::new();
     if ctx.paths.project_config_path.is_none() {
@@ -581,18 +666,25 @@ fn build_next_actions(
                 "session".to_string(),
                 "ensure".to_string(),
             ];
-            if let Some(avd) = &ctx.config.file.project.default_avd {
+            // An explicitly supplied serial always wins over a configured
+            // AVD default: never suggest launching an AVD instead.
+            if let Some(serial) = explicit_serial {
+                ensure.extend(["--serial".to_string(), serial.to_string()]);
+            } else if let Some(avd) = &ctx.config.file.project.default_avd {
                 ensure.extend(["--avd".to_string(), avd.clone()]);
             } else if let Some(serial) = &ctx.config.file.project.default_device {
                 ensure.extend(["--serial".to_string(), serial.clone()]);
             }
             if ensure.len() > 3 {
                 ensure.push("--json".to_string());
-                actions.push(action(
-                    "No session is active; acquire a session for the configured target.",
-                    ensure,
-                    "high",
-                ));
+                let reason = match explicit_serial {
+                    Some(serial) => format!(
+                        "No session is active; acquire a session for serial {serial}."
+                    ),
+                    None => "No session is active; acquire a session for the configured target."
+                        .to_string(),
+                };
+                actions.push(action(&reason, ensure, "high"));
             } else {
                 actions.push(action(
                     "No session is active and no default AVD or device is configured.",
@@ -663,7 +755,7 @@ fn build_next_actions(
             "high",
         ));
     }
-    if observation.is_none() && device.is_some() {
+    if observation.is_none() && device.is_some() && session.is_some() {
         let mut observe = vec![
             "androidforge".to_string(),
             "ui".to_string(),

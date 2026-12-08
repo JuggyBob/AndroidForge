@@ -2556,7 +2556,7 @@ type = "apply_state"
 
     #[test]
     fn fixture_schema_accepts_state_and_rejects_unknown_fields() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixture.schema.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../androidforge-schemas/schema/fixture.schema.json");
         let text = std::fs::read_to_string(&path).expect("read fixture schema");
         let schema: serde_json::Value = serde_json::from_str(&text).expect("parse fixture schema");
         jsonschema::meta::validate(&schema).expect("fixture schema is not valid draft 2020-12");

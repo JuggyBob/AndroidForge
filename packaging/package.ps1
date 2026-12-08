@@ -8,7 +8,7 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 $cargo = Get-Content Cargo.toml -Raw
-if ($cargo -notmatch 'version = "([^"]+)"') { throw 'workspace version not found in Cargo.toml' }
+if ($cargo -notmatch '(?m)^version = "([^"]+)"') { throw 'workspace version not found in Cargo.toml' }
 $version = $Matches[1]
 Write-Output "Packaging AndroidForge $version"
 

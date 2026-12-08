@@ -10,7 +10,7 @@ use serde_json::Value;
 fn schema_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
-        .join("..")
+        .join("androidforge-schemas")
         .join("schema")
 }
 

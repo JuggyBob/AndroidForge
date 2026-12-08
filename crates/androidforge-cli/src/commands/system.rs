@@ -64,27 +64,32 @@ pub async fn notifications(
             let list = notifications
                 .list(&device.serial, package.as_deref())
                 .await?;
+            let redactor = ctx.redactor();
             let human = if list.notifications.is_empty() {
                 "No notifications parsed.\n".to_string()
             } else {
                 list.notifications
                     .iter()
                     .map(|notification| {
+                        let title = notification.title.as_ref().map(|v| redactor.redact(v));
+                        let text = notification.text.as_ref().map(|v| redactor.redact(v));
                         format!(
                             "{} id={:?} tag={:?} channel={:?} title={:?} text={:?}\n",
                             notification.package.as_deref().unwrap_or("-"),
                             notification.id,
                             notification.tag,
                             notification.channel,
-                            notification.title,
-                            notification.text
+                            title,
+                            text
                         )
                     })
                     .collect::<Vec<_>>()
                     .join("")
             };
+            let mut value = serde_json::to_value(&list)?;
+            crate::commands::diagnostics::redact_json_strings(&mut value, &redactor);
             Ok(
-                success("notifications.list", serde_json::to_value(&list)?, human)
+                success("notifications.list", value, human)
                     .with_optional_session(session.map(|session| session.id.clone()))
                     .with_device(device.serial.clone()),
             )
@@ -103,10 +108,12 @@ pub async fn notifications(
             let channels = notifications
                 .channels(&device.serial, package.as_deref())
                 .await?;
+            let mut value = serde_json::to_value(&channels)?;
+            crate::commands::diagnostics::redact_json_strings(&mut value, &ctx.redactor());
             Ok(success(
                 "notifications.channels",
-                serde_json::to_value(&channels)?,
-                serde_json::to_string_pretty(&channels).unwrap_or_default() + "\n",
+                value,
+                ctx.redactor().redact(&serde_json::to_string_pretty(&channels).unwrap_or_default()) + "\n",
             )
             .with_optional_session(session.map(|session| session.id.clone()))
             .with_device(device.serial.clone()))
@@ -175,6 +182,7 @@ async fn wait_notifications(
     let result = notifications
         .wait(&device.serial, &selector, timeout, args.not_exists)
         .await?;
+    let redactor = ctx.redactor();
     let human = if args.not_exists {
         format!("Confirmed absence after {} attempt(s).\n", result.attempts)
     } else {
@@ -184,11 +192,19 @@ async fn wait_notifications(
             result
                 .notification
                 .as_ref()
-                .map(|notification| notification.title.clone().or(notification.text.clone()))
+                .map(|notification| {
+                    notification
+                        .title
+                        .clone()
+                        .or(notification.text.clone())
+                        .map(|text| redactor.redact(&text))
+                })
         )
     };
+    let mut value = serde_json::to_value(&result)?;
+    crate::commands::diagnostics::redact_json_strings(&mut value, &redactor);
     Ok(
-        success("notifications.wait", serde_json::to_value(&result)?, human)
+        success("notifications.wait", value, human)
             .with_device(device.serial.clone()),
     )
 }
@@ -1355,14 +1371,18 @@ async fn time_restore(ctx: &CliContext) -> Result<CommandSuccess> {
     let auto_time = saved
         .get("time:auto_time")
         .and_then(|value| value.as_ref())
-        .and_then(|value| value.parse::<bool>().ok())
-        .unwrap_or(true);
+        .and_then(|value| value.parse::<bool>().ok());
     let auto_time_zone = saved
         .get("time:auto_time_zone")
         .and_then(|value| value.as_ref())
-        .and_then(|value| value.parse::<bool>().ok())
-        .unwrap_or(true);
-    if saved.is_empty() {
+        .and_then(|value| value.parse::<bool>().ok());
+    // Only recorded time:* keys count: a session that merely recorded other
+    // settings (for example a network profile) has no time state to restore
+    // and must not default auto_time/auto_time_zone to true.
+    let has_time_state = ["time:epoch", "time:auto_time", "time:auto_time_zone"]
+        .iter()
+        .any(|key| saved.contains_key(*key));
+    if !has_time_state {
         return Err(ForgeError::new(
             ErrorCode::InvalidArgument,
             "no recorded time state is available for restore",
@@ -1371,16 +1391,21 @@ async fn time_restore(ctx: &CliContext) -> Result<CommandSuccess> {
         .session(session.id));
     }
     let mut warnings = Vec::new();
-    if let Err(error) = manager
-        .set_auto_time(&device.serial, auto_time, auto_time_zone)
-        .await
+    if (auto_time.is_some() || auto_time_zone.is_some())
+        && let Err(error) = manager
+            .set_auto_time(
+                &device.serial,
+                auto_time.unwrap_or(true),
+                auto_time_zone.unwrap_or(true),
+            )
+            .await
     {
         warnings.push(format!(
             "could not restore automatic time settings: {}",
             error.message()
         ));
     }
-    if !auto_time
+    if auto_time == Some(false)
         && let Some(epoch) = epoch
         && let Err(error) = manager.set_time(&device.serial, epoch, true).await
     {

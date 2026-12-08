@@ -7,7 +7,7 @@ use androidforge_core::run::{
     RunContext, RunOptions, RunReport, RunStatus, clear_active_run, get_active_run,
 };
 use androidforge_core::session::Session;
-use androidforge_diagnostics::capture_failure_bundle;
+use androidforge_diagnostics::{FailureProfile, capture_failure_bundle_with_profile};
 
 use crate::context::CliContext;
 
@@ -227,7 +227,8 @@ pub async fn finish_scope(
                 && let Ok(ui) = ctx.ui_manager()
             {
                 let package = ctx.config.package().map(str::to_string);
-                let bundle = capture_failure_bundle(
+                let profile = failure_profile_for(ctx, command, &error);
+                let bundle = capture_failure_bundle_with_profile(
                     &app.adb,
                     Some(&ui),
                     Some(&app),
@@ -236,10 +237,16 @@ pub async fn finish_scope(
                     package.as_deref(),
                     &format!("{command} failed: {}", error.message()),
                     ctx.config.file.diagnostics.include_dumps,
+                    profile,
                 )
                 .await;
                 evidence.extend(bundle.artifacts.clone());
-                error = error.with_artifacts(bundle.artifacts);
+                error = error
+                    .with_context("failure_profile", serde_json::json!(profile.as_str()))
+                    .with_suggestion(
+                        "Rerun with --no-failure-capture for a fast exploratory loop, or --failure-profile full for the complete dumpsys bundle.",
+                    )
+                    .with_artifacts(bundle.artifacts);
             }
             let finish = scope.finish_failure(&error, evidence);
             if let Err(finish_error) = finish {
@@ -251,8 +258,47 @@ pub async fn finish_scope(
     }
 }
 
+fn failure_profile_for(ctx: &CliContext, command: &str, error: &ForgeError) -> FailureProfile {
+    match ctx.failure_profile.as_deref() {
+        Some("compact") => return FailureProfile::Compact,
+        Some("full") => return FailureProfile::Full,
+        _ => {}
+    }
+    // UI selector/action failures are usually exploratory: a screenshot,
+    // hierarchy and short logcat tail answer them in seconds instead of the
+    // multi-megabyte dumpsys bundle. Everything else keeps the full bundle.
+    let ui_action_failure = command.starts_with("ui")
+        && matches!(
+            error.code(),
+            ErrorCode::SelectorNotFound
+                | ErrorCode::SelectorAmbiguous
+                | ErrorCode::ElementNotActionable
+                | ErrorCode::ElementRefStale
+                | ErrorCode::TargetDisappeared
+                | ErrorCode::HierarchyStale
+                | ErrorCode::TextVerificationFailed
+                | ErrorCode::UiAssertionFailed
+        );
+    if ui_action_failure {
+        FailureProfile::Compact
+    } else {
+        FailureProfile::Full
+    }
+}
+
 fn should_capture_failure(ctx: &CliContext, error: &ForgeError) -> bool {
     if ctx.no_failure_capture || ctx.dry_run || !ctx.config.file.diagnostics.capture_on_failure {
+        return false;
+    }
+    // The ui tap --fast path deliberately skips observation and failure
+    // capture so transient overlays stay testable.
+    if error
+        .body()
+        .context
+        .get("fast_path")
+        .and_then(|value| value.as_bool())
+        == Some(true)
+    {
         return false;
     }
     // Package/certificate checks happen before the device is touched. A full

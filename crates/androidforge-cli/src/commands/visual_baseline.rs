@@ -581,7 +581,7 @@ mod tests {
 
     fn validate_baseline(value: &Value) {
         validate_schema(
-            include_str!("../../../../schema/visual-baseline.schema.json"),
+            androidforge_schemas::schema("visual-baseline.schema.json").expect("visual-baseline schema"),
             value,
         );
     }
@@ -817,7 +817,7 @@ mod tests {
         let value = serde_json::to_value(&pass).unwrap();
         validate_baseline(&value["baseline"]);
         validate_schema(
-            include_str!("../../../../schema/visual-diff.schema.json"),
+            androidforge_schemas::schema("visual-diff.schema.json").expect("visual-diff schema"),
             &value["diff"],
         );
 

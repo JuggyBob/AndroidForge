@@ -129,6 +129,12 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_failure_capture: bool,
 
+    /// Failure-evidence profile: compact (screenshot, hierarchy, focused
+    /// window and a short logcat tail) or full (the complete dumpsys bundle).
+    /// Defaults to compact for UI selector/action failures and full otherwise.
+    #[arg(long = "failure-profile", global = true, value_parser = ["compact", "full"])]
+    pub failure_profile: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -606,6 +612,10 @@ pub struct SessionEnsureArgs {
     /// Emulator console port to use when launching the requested AVD.
     #[arg(long)]
     pub port: Option<u16>,
+    /// GPU mode passed to the emulator as -gpu <mode>, for example
+    /// swiftshader_indirect (recommended headless default on some hosts) or off.
+    #[arg(long)]
+    pub gpu: Option<String>,
     /// Start the emulator headless.
     #[arg(long)]
     pub headless: bool,
@@ -639,6 +649,10 @@ pub struct SessionStartArgs {
     pub memory: Option<u32>,
     #[arg(long)]
     pub cores: Option<u32>,
+    /// GPU mode passed to the emulator as -gpu <mode>, for example
+    /// swiftshader_indirect or off.
+    #[arg(long)]
+    pub gpu: Option<String>,
     #[arg(long)]
     pub cold_boot: bool,
     /// Allow manual emulator snapshots by omitting the default -no-snapshot-save flag.
@@ -1530,6 +1544,23 @@ pub struct UiTapArgs {
     /// Capture a screenshot after the tap and postconditions complete.
     #[arg(long = "capture-after")]
     pub capture_after: Option<PathBuf>,
+    /// Dispatch the tap even when the matched node is not clickable and has
+    /// no clickable ancestor. Off by default: such taps fail with
+    /// E_ELEMENT_NOT_ACTIONABLE instead of silently doing nothing.
+    #[arg(long)]
+    pub allow_non_clickable: bool,
+    /// Fast transient-UI path: resolve and tap once, with no receipt, no
+    /// postconditions and no failure bundle. For overlays that vanish in
+    /// seconds; cannot combine with --receipt or effect verification.
+    #[arg(long)]
+    pub fast: bool,
+    /// Verify the observed effect after tapping: any, navigated,
+    /// content_changed, dialog_appeared or no_change.
+    #[arg(long = "expect-effect")]
+    pub expect_effect: Option<String>,
+    /// Fail when the tap produces no visible change.
+    #[arg(long = "fail-on-no-change")]
+    pub fail_on_no_change: bool,
     /// Return a compact action receipt with before/after observations and an effect classification.
     #[arg(long)]
     pub receipt: bool,
@@ -1599,6 +1630,11 @@ pub struct UiTextArgs {
     pub hide_keyboard: bool,
     #[arg(long)]
     pub no_verify: bool,
+    /// Tap the selector target first so it gains focus before typing. With
+    /// a selector this is one step instead of tap-then-type; without one it
+    /// is an error rather than typing at an unknown target.
+    #[arg(long = "focus-first")]
+    pub focus_first: bool,
     /// Return a compact action receipt with before/after observations and an effect classification.
     #[arg(long)]
     pub receipt: bool,
@@ -1708,6 +1744,11 @@ pub struct UiSettleArgs {
 pub struct UiScrollArgs {
     #[arg(long, default_value = "down")]
     pub direction: String,
+    /// Swipe inside this explicit gesture rectangle (device pixels
+    /// x1,y1,x2,y2). Unlike --region, which is a node-selector bounds
+    /// filter, this is the area the scroll gesture itself uses.
+    #[arg(long = "gesture-region")]
+    pub gesture_region: Option<String>,
     #[command(flatten)]
     pub selector: SelectorArgs,
     /// Return a compact action receipt with before/after observations and an effect classification.
@@ -1840,7 +1881,8 @@ pub struct CaptureContrastArgs {
     /// Sample a single device pixel at x,y instead of a region.
     #[arg(long, conflicts_with = "region")]
     pub at: Option<String>,
-    /// Device-pixel background region x,y,w,h.
+    /// Device-pixel background region x1,y1,x2,y2 (same convention as every
+    /// other capture/ui region).
     #[arg(long, conflicts_with = "at")]
     pub region: Option<String>,
     /// Use the most frequent colour in the region instead of its average.
@@ -1938,7 +1980,8 @@ pub struct CaptureAssertColorArgs {
     /// Sample a single device pixel at x,y instead of the image centre.
     #[arg(long, conflicts_with = "region")]
     pub at: Option<String>,
-    /// Device-pixel region x,y,w,h to sample.
+    /// Device-pixel region x1,y1,x2,y2 to sample (same convention as every
+    /// other capture/ui region).
     #[arg(long, conflicts_with = "at")]
     pub region: Option<String>,
     /// Use the most frequent colour in the sampled region instead of its average.

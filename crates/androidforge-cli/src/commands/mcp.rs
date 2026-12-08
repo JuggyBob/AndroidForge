@@ -28,7 +28,7 @@ pub fn mcp(command: &McpCommand) -> Result<CommandSuccess> {
     }
 }
 
-pub fn tools(cli: &Cli, command: &ToolsCommand) -> Result<CommandSuccess> {
+pub async fn tools(cli: &Cli, command: &ToolsCommand) -> Result<CommandSuccess> {
     match command {
         ToolsCommand::Schema(args) => tools_schema(args),
         ToolsCommand::Catalog => {
@@ -41,7 +41,7 @@ pub fn tools(cli: &Cli, command: &ToolsCommand) -> Result<CommandSuccess> {
             ))
         }
         ToolsCommand::Install { tool, force } => install_tool(cli, tool, *force),
-        ToolsCommand::Status { tool } => tool_status(cli, tool.as_deref()),
+        ToolsCommand::Status { tool } => tool_status(cli, tool.as_deref()).await,
         ToolsCommand::Uninstall { tool } => uninstall_tool(cli, tool),
     }
 }
@@ -316,7 +316,7 @@ fn extract_maestro_zip(bytes: &[u8], destination: &std::path::Path) -> Result<()
     Ok(())
 }
 
-fn tool_status(cli: &Cli, requested: Option<&str>) -> Result<CommandSuccess> {
+async fn tool_status(cli: &Cli, requested: Option<&str>) -> Result<CommandSuccess> {
     if let Some(tool) = requested
         && !tool.eq_ignore_ascii_case("maestro")
     {
@@ -341,9 +341,22 @@ fn tool_status(cli: &Cli, requested: Option<&str>) -> Result<CommandSuccess> {
         (Some(_), false) => "external",
         (None, _) => "not-installed",
     };
+    let probe = crate::commands::doctor::inspect_tool(
+        "maestro",
+        toolchain.maestro.as_ref(),
+        Some("--version"),
+        cli.trace,
+        toolchain.java.as_deref(),
+    )
+    .await;
+    let usable = probe.available;
     let value = json!({
         "tool": "maestro",
         "installed": installed,
+        "available": usable,
+        "usable": usable,
+        "degraded_reason": probe.degraded_reason.clone(),
+        "version": probe.version.clone(),
         "path": path_on_disk.clone().map(|path| path.to_string_lossy().into_owned()),
         "source": source,
         "managed": managed_active,
@@ -353,7 +366,14 @@ fn tool_status(cli: &Cli, requested: Option<&str>) -> Result<CommandSuccess> {
         "java": toolchain.java.as_ref().map(|path| path.to_string_lossy().into_owned()),
         "install_command": "androidforge tools install maestro --yes",
     });
-    let human = if let Some(path) = &path_on_disk {
+    let human = if let Some(path) = &path_on_disk && !usable {
+        format!(
+            "maestro present but not usable ({})\npath: {}\nreason: {}\nInstall a JDK 17+ and point JAVA_HOME at it, then recheck with doctor.\n",
+            source,
+            path.display(),
+            probe.degraded_reason.as_deref().unwrap_or("probe failed")
+        )
+    } else if let Some(path) = &path_on_disk {
         format!(
             "maestro installed ({})\npath: {}\nmanaged: {}\nversion: {}\n",
             source,
@@ -593,7 +613,7 @@ pub fn tool_definitions() -> Vec<Value> {
     ));
     tools.push(tool(
         "androidforge_session_ensure",
-        "Idempotently acquire, attach or launch a device session. Supports waiting for a busy device.",
+        "Idempotently acquire, attach or launch a device session. Supports waiting for a busy device. Device-mutation: requires confirm=true unless dry_run.",
         schema(
             json!({
                 "avd": {"type": "string"},
@@ -603,6 +623,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "headless": {"type": "boolean"},
                 "wait": {"type": "boolean"},
                 "timeout": {"type": "string"},
+                "confirm": {"type": "boolean", "description": "Required unless dry_run is true."},
+                "dry_run": {"type": "boolean"},
                 "project": {"type": "string"},
             }),
             &[],
@@ -664,11 +686,13 @@ pub fn tool_definitions() -> Vec<Value> {
     ));
     tools.push(tool(
         "androidforge_ui_text",
-        "Type text into an editable field, optionally clearing it first and hiding the keyboard.",
+        "Type text into an editable field, optionally clearing it first and hiding the keyboard. Pass the string to type in value; text is only a node selector (visible text matcher), never the typed value when value is set.",
         merge_common_selector(
-            common_selector(&["session", "text"]),
+            common_selector(&["session"]),
             json!({
-                "text": {"type": "string"},
+                "value": {"type": "string", "description": "The text to type. This is the input value, distinct from the selector text matcher."},
+                "text": {"type": "string", "description": "Selector only: visible text of the target node. Legacy callers may pass the typed value as text only when no selector text is intended; prefer value."},
+                "focus_first": {"type": "boolean", "description": "Tap the selector target first so it gains focus before typing."},
                 "clear": {"type": "boolean"},
                 "hide_keyboard": {"type": "boolean"},
             }),
@@ -918,7 +942,7 @@ pub fn tool_definitions() -> Vec<Value> {
             json!({
                 "rgb": {"type": "string", "description": "Expected opaque colour in #RRGGBB form."},
                 "at": {"type": "string", "description": "Sample one device pixel at x,y."},
-                "region": {"type": "string", "description": "Device-pixel region x,y,w,h to sample."},
+                "region": {"type": "string", "description": "Device-pixel region x1,y1,x2,y2 to sample (same convention as screenshot/baseline/ui regions)."},
                 "majority": {"type": "boolean", "description": "Use the most frequent colour of the region."},
                 "tolerance": {"type": "integer", "minimum": 0, "maximum": 255, "description": "Max per-channel difference (default 16)."},
                 "timeout": {"type": "string", "description": "Screenshot timeout, for example 10s."},
@@ -1798,33 +1822,70 @@ fn run_cli(argv: &[String]) -> (bool, String, String) {
             );
         }
     };
+    // Redirect to temp files, never pipes: a detached grandchild (emulator,
+    // logcat watcher, Gradle daemon) can inherit a pipe FD and keep the
+    // reader threads blocked forever after the direct child exits. Files
+    // have no reader to join, and partial output survives a timeout kill.
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir().join(format!("androidforge-mcp-{unique}"));
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        return (false, String::new(), format!("could not create MCP temp dir: {error}"));
+    }
+    let stdout_path = dir.join("stdout.log");
+    let stderr_path = dir.join("stderr.log");
+    let stdout_file = match std::fs::File::create(&stdout_path) {
+        Ok(file) => file,
+        Err(error) => return (false, String::new(), format!("could not create MCP stdout temp file: {error}")),
+    };
+    let stderr_file = match std::fs::File::create(&stderr_path) {
+        Ok(file) => file,
+        Err(error) => return (false, String::new(), format!("could not create MCP stderr temp file: {error}")),
+    };
+    let stdout_handle = match stdout_file.try_clone() {
+        Ok(file) => file,
+        Err(error) => return (false, String::new(), format!("could not clone MCP stdout temp file: {error}")),
+    };
+    let stderr_handle = match stderr_file.try_clone() {
+        Ok(file) => file,
+        Err(error) => return (false, String::new(), format!("could not clone MCP stderr temp file: {error}")),
+    };
     let mut child = match Command::new(exe)
         .args(argv)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(stdout_handle))
+        .stderr(Stdio::from(stderr_handle))
         .spawn()
     {
         Ok(child) => child,
         Err(error) => return (false, String::new(), format!("could not run CLI: {error}")),
     };
     let pid = child.id();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || read_limited(stdout_pipe, 32 * 1024 * 1024));
-    let stderr_reader = std::thread::spawn(move || read_limited(stderr_pipe, 8 * 1024 * 1024));
+    let execution_limit = mcp_execution_limit(argv);
     let started = Instant::now();
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < Duration::from_secs(600) => {
+            Ok(None) if started.elapsed() < execution_limit => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             Ok(None) => {
                 timed_out = true;
                 androidforge_process::kill_tree(pid);
-                let _ = child.wait();
+                let grace = Instant::now();
+                while grace.elapsed() < Duration::from_secs(5) {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    }
+                }
                 break None;
             }
             Err(error) => {
@@ -1838,16 +1899,24 @@ fn run_cli(argv: &[String]) -> (bool, String, String) {
             }
         }
     };
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    let stdout = read_file_limited(&stdout_path, 32 * 1024 * 1024);
+    let stderr = read_file_limited(&stderr_path, 8 * 1024 * 1024);
+    drop(stdout_file);
+    drop(stderr_file);
+    let _ = std::fs::remove_dir_all(&dir);
     if timed_out {
-        return (
-            false,
-            stdout,
+        let secs = execution_limit.as_secs();
+        let detail = if argv.first().is_some_and(|arg| arg == "build") {
+            let argv_json = serde_json::to_value(argv)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|_| "[]".to_string());
             format!(
-                "{stderr}\nMCP tool execution exceeded the 600 second limit and was terminated."
-            ),
-        );
+                "\nMCP tool execution exceeded the {secs} second limit and was terminated. {{\"error\":\"E_BUILD_INTERRUPTED\",\"argv\":{argv_json},\"timeout_secs\":{secs}}}"
+            )
+        } else {
+            format!("\nMCP tool execution exceeded the {secs} second limit and was terminated.")
+        };
+        return (false, stdout, format!("{stderr}{detail}"));
     }
     (
         status.is_some_and(|status| status.success()),
@@ -1856,13 +1925,71 @@ fn run_cli(argv: &[String]) -> (bool, String, String) {
     )
 }
 
-fn read_limited<R: std::io::Read>(pipe: Option<R>, limit: u64) -> String {
-    let Some(pipe) = pipe else {
-        return String::new();
-    };
-    let mut bytes = Vec::new();
-    let _ = pipe.take(limit).read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+fn read_file_limited(path: &std::path::Path, limit: usize) -> String {
+    match std::fs::read(path) {
+        Ok(mut bytes) => {
+            bytes.truncate(limit);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// MCP-side execution limit for one tool call. When the CLI argv carries its
+/// own --timeout, the limit extends past it so the CLI can return its own
+/// structured timeout receipt (with log path) instead of being killed here.
+fn mcp_execution_limit(argv: &[String]) -> std::time::Duration {
+    match argv_timeout_secs(argv) {
+        Some(secs) => std::time::Duration::from_secs((secs + 60).min(6 * 3600)),
+        None => std::time::Duration::from_secs(600),
+    }
+}
+
+fn argv_timeout_secs(argv: &[String]) -> Option<u64> {
+    for (index, arg) in argv.iter().enumerate() {
+        if arg == "--timeout"
+            && let Some(value) = argv.get(index + 1)
+        {
+            return parse_duration_secs_loose(value);
+        }
+        if let Some(value) = arg.strip_prefix("--timeout=") {
+            return parse_duration_secs_loose(value);
+        }
+    }
+    None
+}
+
+fn parse_duration_secs_loose(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(secs);
+    }
+    let mut total: u64 = 0;
+    let mut number = String::new();
+    let mut saw_unit = false;
+    for ch in value.chars() {
+        if ch.is_ascii_digit() {
+            number.push(ch);
+        } else {
+            let multiplier = match ch {
+                's' => 1u64,
+                'm' => 60,
+                'h' => 3600,
+                _ => return None,
+            };
+            let parsed: u64 = number.parse().ok()?;
+            total = total.checked_add(parsed.checked_mul(multiplier)?)?;
+            number.clear();
+            saw_unit = true;
+        }
+    }
+    if !saw_unit || !number.is_empty() {
+        return None;
+    }
+    Some(total)
 }
 
 fn arg_str(arguments: &Value, key: &str) -> Option<String> {
@@ -1906,6 +2033,10 @@ fn push_global(argv: &mut Vec<String>, arguments: &Value) {
 }
 
 fn push_selector(argv: &mut Vec<String>, arguments: &Value) {
+    push_selector_inner(argv, arguments, true);
+}
+
+fn push_selector_inner(argv: &mut Vec<String>, arguments: &Value, include_text_selector: bool) {
     for (key, flag) in [
         ("text", "--text"),
         ("contains", "--contains"),
@@ -1925,6 +2056,9 @@ fn push_selector(argv: &mut Vec<String>, arguments: &Value) {
         ("ref", "--ref"),
         ("expect_token", "--expect-token"),
     ] {
+        if !include_text_selector && key == "text" {
+            continue;
+        }
         if let Some(value) = arguments.get(key) {
             let value = value
                 .as_str()
@@ -2006,11 +2140,20 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
             }
         }
         "androidforge_session_ensure" => {
+            if !arg_bool(arguments, "dry_run") && !arg_bool(arguments, "confirm") {
+                return Err(
+                    "androidforge_session_ensure is a device-mutation command and requires confirm=true"
+                        .to_string(),
+                );
+            }
             argv.extend([
                 "session".to_string(),
                 "ensure".to_string(),
                 "--json".to_string(),
             ]);
+            if arg_bool(arguments, "dry_run") {
+                argv.push("--dry-run".to_string());
+            }
             push_global(&mut argv, arguments);
             for (key, flag) in [
                 ("avd", "--avd"),
@@ -2115,16 +2258,28 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
             }
         }
         "androidforge_ui_text" => {
-            let text = arg_str(arguments, "text")
-                .ok_or_else(|| "androidforge_ui_text requires text".to_string())?;
+            // value is the string to type. text is a selector matcher when
+            // value is present; for legacy callers text alone is the value
+            // (the previously documented behaviour) and must not also be
+            // forwarded as --text, which made the documented call fail with
+            // E_SELECTOR_NOT_FOUND and broke --ref + value combinations.
+            let has_value_field = arguments
+                .as_object()
+                .is_some_and(|object| object.contains_key("value"));
+            let typed = arg_str(arguments, "value")
+                .or_else(|| arg_str(arguments, "text"))
+                .ok_or_else(|| "androidforge_ui_text requires value (text to type)".to_string())?;
             argv.extend([
                 "ui".to_string(),
                 "text".to_string(),
-                text,
+                typed,
                 "--json".to_string(),
             ]);
             push_global(&mut argv, arguments);
-            push_selector(&mut argv, arguments);
+            push_selector_inner(&mut argv, arguments, has_value_field);
+            if arg_bool(arguments, "focus_first") {
+                argv.push("--focus-first".to_string());
+            }
         }
         "androidforge_ui_dismiss_overlays" => {
             let dry_run = arg_bool(arguments, "dry_run");
@@ -2741,6 +2896,12 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
             }
         }
         "androidforge_fixture_run" => {
+            if !arg_bool(arguments, "dry_run") && !arg_bool(arguments, "confirm") {
+                return Err(
+                    "androidforge_fixture_run is destructive and requires confirm=true"
+                        .to_string(),
+                );
+            }
             let fixture = arg_str(arguments, "name")
                 .ok_or_else(|| "androidforge_fixture_run requires name".to_string())?;
             argv.extend([
@@ -4285,6 +4446,56 @@ mod tests {
             tool["inputSchema"]["properties"]["serial"]["type"], "array",
             "{tool}"
         );
+    }
+
+    #[test]
+    fn mcp_execution_limit_extends_past_cli_timeout() {
+        assert_eq!(parse_duration_secs_loose("600"), Some(600));
+        assert_eq!(parse_duration_secs_loose("20m"), Some(1200));
+        assert_eq!(parse_duration_secs_loose("1h30m"), Some(5400));
+        assert_eq!(parse_duration_secs_loose("soon"), None);
+        let argv = vec!["build".to_string(), "--timeout".to_string(), "20m".to_string()];
+        assert_eq!(mcp_execution_limit(&argv).as_secs(), 1260);
+        assert_eq!(mcp_execution_limit(&["build".to_string()]).as_secs(), 600);
+    }
+
+    #[test]
+    fn ui_text_value_is_positional_not_a_selector() {
+        // Documented call: value in the value field, field found by content_desc.
+        let argv = tool_argv(
+            "androidforge_ui_text",
+            &json!({"session": "ses-1", "content_desc": "Preset name", "value": "AVD test 2.1", "clear": true}),
+        )
+        .unwrap();
+        let pos = argv.iter().position(|arg| arg == "AVD test 2.1").unwrap();
+        assert_eq!(argv[pos - 1], "text", "{argv:?}");
+        assert!(!argv.contains(&"--text".to_string()), "{argv:?}");
+        assert!(argv.contains(&"--content-desc".to_string()), "{argv:?}");
+        // Legacy call: text alone is the value, never also --text.
+        let legacy = tool_argv(
+            "androidforge_ui_text",
+            &json!({"session": "ses-1", "role": "edit_text", "text": "hello"}),
+        )
+        .unwrap();
+        assert!(legacy.contains(&"hello".to_string()), "{legacy:?}");
+        assert!(!legacy.contains(&"--text".to_string()), "{legacy:?}");
+        // Ref + value: value stays positional, no selector conflict.
+        let by_ref = tool_argv(
+            "androidforge_ui_text",
+            &json!({"session": "ses-1", "ref": "el-abc", "expect_token": "obs-1", "value": "typed"}),
+        )
+        .unwrap();
+        assert!(by_ref.contains(&"--ref".to_string()), "{by_ref:?}");
+        assert!(by_ref.contains(&"typed".to_string()), "{by_ref:?}");
+        assert!(!by_ref.contains(&"--text".to_string()), "{by_ref:?}");
+        // Explicit selector text + value keeps both, distinctly.
+        let both = tool_argv(
+            "androidforge_ui_text",
+            &json!({"session": "ses-1", "text": "Name", "value": "typed"}),
+        )
+        .unwrap();
+        let text_at = both.iter().position(|arg| arg == "--text").unwrap();
+        assert_eq!(both[text_at + 1], "Name", "{both:?}");
     }
 
     #[test]

@@ -548,7 +548,7 @@ fn enrich_check(check: &Check) -> CheckView {
     }
 }
 
-async fn inspect_tool(
+pub(crate) async fn inspect_tool(
     name: &str,
     path: Option<&std::path::PathBuf>,
     version_arg: Option<&str>,
@@ -558,7 +558,7 @@ async fn inspect_tool(
     let Some(path) = path else {
         return androidforge_core::model::ToolInfo::missing(name, "not found");
     };
-    let version = if let Some(arg) = version_arg {
+    let probe = if let Some(arg) = version_arg {
         let mut spec = CommandSpec::new(path.to_string_lossy().into_owned())
             .args([arg])
             .timeout(Duration::from_secs(15))
@@ -585,22 +585,111 @@ async fn inspect_tool(
                 );
         }
         Runner::new(trace).run(spec).await.ok().map(|output| {
-            output
-                .combined_text()
+            let text = output.combined_text();
+            let first = text
                 .lines()
                 .find(|line| !line.trim().is_empty())
                 .unwrap_or("unknown")
                 .trim()
-                .to_string()
+                .to_string();
+            (first, output.success && !output.timed_out)
         })
     } else {
         None
     };
+    let (version, probe_ok) = match probe {
+        Some((text, ok)) => (Some(text), ok),
+        None => (None, false),
+    };
+    if version_arg.is_some() {
+        let reason = tool_probe_degraded_reason(name, version.as_deref(), probe_ok)
+            .or_else(|| maestro_java_home_reason(name, java));
+        if let Some(reason) = reason {
+            return androidforge_core::model::ToolInfo::degraded(
+                name,
+                path.to_string_lossy().into_owned(),
+                version,
+                reason,
+            );
+        }
+    }
     androidforge_core::model::ToolInfo::available(
         name,
         path.to_string_lossy().into_owned(),
         version,
     )
+}
+
+/// Classify a failed tool probe. A present executable whose version probe
+/// errors, or Java that is missing/invalid/too old for Maestro, is degraded -
+/// never reported as available merely because the file exists.
+fn tool_probe_degraded_reason(
+    name: &str,
+    version: Option<&str>,
+    probe_ok: bool,
+) -> Option<String> {
+    let text = version?;
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("java_home") && (lower.contains("invalid") || lower.contains("error")) {
+        return Some(format!("java_home_invalid: {text}"));
+    }
+    if !probe_ok {
+        return Some(format!("version probe failed: {text}"));
+    }
+    if name == "maestro" && lower.trim_start().starts_with("error") {
+        return Some(format!(
+            "maestro probe reported an error (check JAVA_HOME and the Java version): {text}"
+        ));
+    }
+    if name == "java"
+        && let Some(major) = parse_java_major(text)
+        && major < 17
+    {
+        return Some(format!(
+            "java_too_old: found Java {major}; Maestro and modern Android tooling require Java 17 or newer"
+        ));
+    }
+    if name == "maestro"
+        && let Ok(home) = std::env::var("JAVA_HOME")
+        && !home.trim().is_empty()
+        && !Path::new(home.trim()).is_dir()
+    {
+        return Some(format!(
+            "java_home_invalid: JAVA_HOME={} is not a directory",
+            home.trim()
+        ));
+    }
+    None
+}
+
+fn maestro_java_home_reason(name: &str, java: Option<&Path>) -> Option<String> {
+    if name != "maestro" {
+        return None;
+    }
+    let java = java?;
+    let home = java.parent().and_then(Path::parent)?;
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    if home.join("bin").join(exe).is_file() {
+        None
+    } else {
+        Some(format!(
+            "java_home_invalid: {} does not contain bin/{exe}; point JAVA_HOME at a JDK 17+ home",
+            home.display()
+        ))
+    }
+}
+
+fn parse_java_major(text: &str) -> Option<u32> {
+    let start = text.find('"')?;
+    let rest = &text[start + 1..];
+    let quoted = &rest[..rest.find('"')?];
+    let mut parts = quoted.split('.');
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        parts.next()?.split('_').next()?.parse().ok()
+    } else {
+        Some(first)
+    }
 }
 
 fn ok(name: &str, detail: impl Into<String>) -> Check {
@@ -1174,7 +1263,15 @@ pub async fn capabilities(cli: &Cli) -> Result<CommandSuccess> {
     let has_emulator = toolchain.emulator.is_some();
     let has_aapt2 = toolchain.aapt2.is_some();
     let has_apksigner = toolchain.apksigner.is_some();
-    let has_maestro = toolchain.maestro.is_some();
+    let has_maestro = inspect_tool(
+        "maestro",
+        toolchain.maestro.as_ref(),
+        Some("--version"),
+        cli.trace,
+        toolchain.java.as_deref(),
+    )
+    .await
+    .available;
     let mut items = Vec::new();
     let mut add = |name: &str, status: &str, requires: &[&str], notes: &str| {
         items.push(Capability {
@@ -1632,160 +1729,7 @@ pub fn schema(command: &SchemaCommand) -> Result<CommandSuccess> {
 }
 
 pub(crate) fn schema_files() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (
-            "androidforge.schema.json",
-            include_str!("../../../../schema/androidforge.schema.json"),
-        ),
-        (
-            "adapter.schema.json",
-            include_str!("../../../../schema/adapter.schema.json"),
-        ),
-        (
-            "fixture.schema.json",
-            include_str!("../../../../schema/fixture.schema.json"),
-        ),
-        (
-            "hook.schema.json",
-            include_str!("../../../../schema/hook.schema.json"),
-        ),
-        (
-            "conformance.schema.json",
-            include_str!("../../../../schema/conformance.schema.json"),
-        ),
-        (
-            "analysis.schema.json",
-            include_str!("../../../../schema/analysis.schema.json"),
-        ),
-        (
-            "maintenance.schema.json",
-            include_str!("../../../../schema/maintenance.schema.json"),
-        ),
-        (
-            "context.schema.json",
-            include_str!("../../../../schema/context.schema.json"),
-        ),
-        (
-            "observation.schema.json",
-            include_str!("../../../../schema/observation.schema.json"),
-        ),
-        (
-            "ui-diff.schema.json",
-            include_str!("../../../../schema/ui-diff.schema.json"),
-        ),
-        (
-            "diagnosis.schema.json",
-            include_str!("../../../../schema/diagnosis.schema.json"),
-        ),
-        (
-            "session-ensure.schema.json",
-            include_str!("../../../../schema/session-ensure.schema.json"),
-        ),
-        (
-            "repair-plan.schema.json",
-            include_str!("../../../../schema/repair-plan.schema.json"),
-        ),
-        (
-            "agent-test.schema.json",
-            include_str!("../../../../schema/agent-test.schema.json"),
-        ),
-        (
-            "action-receipt.schema.json",
-            include_str!("../../../../schema/action-receipt.schema.json"),
-        ),
-        (
-            "recurrence.schema.json",
-            include_str!("../../../../schema/recurrence.schema.json"),
-        ),
-        (
-            "apk-resolution.schema.json",
-            include_str!("../../../../schema/apk-resolution.schema.json"),
-        ),
-        (
-            "apk-diff.schema.json",
-            include_str!("../../../../schema/apk-diff.schema.json"),
-        ),
-        (
-            "app-verify.schema.json",
-            include_str!("../../../../schema/app-verify.schema.json"),
-        ),
-        (
-            "app-data.schema.json",
-            include_str!("../../../../schema/app-data.schema.json"),
-        ),
-        (
-            "ui-wait.schema.json",
-            include_str!("../../../../schema/ui-wait.schema.json"),
-        ),
-        (
-            "network-mock.schema.json",
-            include_str!("../../../../schema/network-mock.schema.json"),
-        ),
-        (
-            "visual-diff.schema.json",
-            include_str!("../../../../schema/visual-diff.schema.json"),
-        ),
-        (
-            "session-list.schema.json",
-            include_str!("../../../../schema/session-list.schema.json"),
-        ),
-        (
-            "tools-catalog.schema.json",
-            include_str!("../../../../schema/tools-catalog.schema.json"),
-        ),
-        (
-            "bundle.schema.json",
-            include_str!("../../../../schema/bundle.schema.json"),
-        ),
-        (
-            "health.schema.json",
-            include_str!("../../../../schema/health.schema.json"),
-        ),
-        (
-            "matrix.schema.json",
-            include_str!("../../../../schema/matrix.schema.json"),
-        ),
-        (
-            "performance.schema.json",
-            include_str!("../../../../schema/performance.schema.json"),
-        ),
-        (
-            "agent-brief.schema.json",
-            include_str!("../../../../schema/agent-brief.schema.json"),
-        ),
-        (
-            "wireless.schema.json",
-            include_str!("../../../../schema/wireless.schema.json"),
-        ),
-        (
-            "frames.schema.json",
-            include_str!("../../../../schema/frames.schema.json"),
-        ),
-        (
-            "capture-launch.schema.json",
-            include_str!("../../../../schema/capture-launch.schema.json"),
-        ),
-        (
-            "network-mock-scenario.schema.json",
-            include_str!("../../../../schema/network-mock-scenario.schema.json"),
-        ),
-        (
-            "visual-baseline.schema.json",
-            include_str!("../../../../schema/visual-baseline.schema.json"),
-        ),
-        (
-            "a11y.schema.json",
-            include_str!("../../../../schema/a11y.schema.json"),
-        ),
-        (
-            "scenario.schema.json",
-            include_str!("../../../../schema/scenario.schema.json"),
-        ),
-        (
-            "report.schema.json",
-            include_str!("../../../../schema/report.schema.json"),
-        ),
-    ]
+    androidforge_schemas::schema_files()
 }
 
 pub fn init(cli: &Cli, args: &InitArgs) -> Result<CommandSuccess> {
@@ -2289,6 +2233,31 @@ mod capacity_tests {
             tag: None,
             ram_mb,
         }
+    }
+
+    #[test]
+    fn maestro_probe_with_java_home_error_is_degraded_not_available() {
+        let reason = tool_probe_degraded_reason(
+            "maestro",
+            Some("ERROR: JAVA_HOME is set to an invalid directory: C:/bad/java"),
+            true,
+        )
+        .expect("degraded");
+        assert!(reason.starts_with("java_home_invalid"), "{reason}");
+        let java_reason =
+            tool_probe_degraded_reason("java", Some("java version \"1.8.0_401\""), true)
+                .expect("old java degraded");
+        assert!(java_reason.starts_with("java_too_old"), "{java_reason}");
+        assert_eq!(
+            parse_java_major("openjdk version \"17.0.9\" 2023-10-17"),
+            Some(17)
+        );
+        assert!(
+            tool_probe_degraded_reason("maestro", Some("Maestro 2.12.1"), true).is_none()
+                || std::env::var("JAVA_HOME").map_or(false, |home| {
+                    !home.trim().is_empty() && !std::path::Path::new(home.trim()).is_dir()
+                })
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub struct CliResolution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliSource {
     Configured,
+    Environment,
     Adjacent,
     Development,
     Path,
@@ -21,6 +22,7 @@ impl CliSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Configured => "configured path",
+            Self::Environment => "ANDROIDFORGE_EXE environment variable",
             Self::Adjacent => "bundled executable",
             Self::Development => "development build",
             Self::Path => "PATH",
@@ -39,6 +41,24 @@ pub fn resolve(explicit: Option<&Path>) -> Result<CliResolution> {
         return Ok(CliResolution {
             path: path.to_path_buf(),
             source: CliSource::Configured,
+        });
+    }
+
+    // An explicit ANDROIDFORGE_EXE wins over implicit discovery (and fails
+    // loudly when missing): smoke/CI harnesses point the desktop at the exact
+    // binary under test instead of whatever --version happens to resolve.
+    if let Ok(env_path) = std::env::var("ANDROIDFORGE_EXE")
+        && !env_path.trim().is_empty()
+    {
+        let path = PathBuf::from(env_path.trim());
+        if !path.is_file() {
+            return Err(DesktopError::CliNotFound {
+                searched: vec![path],
+            });
+        }
+        return Ok(CliResolution {
+            path,
+            source: CliSource::Environment,
         });
     }
 

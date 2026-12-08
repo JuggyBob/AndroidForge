@@ -13,7 +13,7 @@ use androidforge_ui::UiManager;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::fixture::{FixtureRunOptions, FixtureStatus, run_fixture};
+use crate::fixture::{FixtureRunOptions, FixtureStatus, run_fixture_with_data_policy};
 use crate::maestro::run_maestro;
 
 const CONFORMANCE_VERSION: u32 = 1;
@@ -115,6 +115,7 @@ pub async fn run_conformance(
     run: &mut RunContext,
     flow_override: Option<&Path>,
     confirmed: bool,
+    allow_data_mutation: bool,
     trace: bool,
 ) -> Result<ConformanceResult> {
     let path = resolve_conformance_path(config, flow_override)?;
@@ -131,7 +132,11 @@ pub async fn run_conformance(
         let mut options = FixtureRunOptions::new(fixture.clone());
         options.confirmed = confirmed;
         options.trace = trace;
-        match run_fixture(config, session, app, ui, paths, run, &options).await {
+        match run_fixture_with_data_policy(
+            config, session, app, ui, paths, run, &options, allow_data_mutation,
+        )
+        .await
+        {
             Ok(result) => {
                 artifacts.extend(result.artifacts);
                 warnings.extend(result.warnings);
@@ -215,7 +220,10 @@ pub async fn run_conformance(
                 let mut options = FixtureRunOptions::new(name.clone());
                 options.confirmed = confirmed;
                 options.trace = trace;
-                let result = run_fixture(config, session, app, ui, paths, run, &options).await?;
+                let result = run_fixture_with_data_policy(
+                    config, session, app, ui, paths, run, &options, allow_data_mutation,
+                )
+                .await?;
                 (
                     Some(if result.status == FixtureStatus::Success {
                         0

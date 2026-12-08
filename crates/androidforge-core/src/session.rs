@@ -72,12 +72,20 @@ pub struct Session {
     /// Whether the emulator was launched with manual snapshot support.
     #[serde(default)]
     pub snapshot_save: bool,
+    /// Whether this session explicitly prepared device settings (--prepare).
+    /// A wake-only attach/start without --prepare leaves this false.
+    #[serde(default)]
+    pub prepared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emulator_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emulator_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_stderr_log_path: Option<String>,
     pub created_at: String,
     pub heartbeat_at: String,
     pub updated_at: String,
@@ -129,9 +137,12 @@ impl Session {
             port,
             headless,
             snapshot_save: false,
+            prepared: false,
             profile: None,
             emulator_pid: None,
             emulator_args: Vec::new(),
+            emulator_log_path: None,
+            emulator_stderr_log_path: None,
             created_at: now.clone(),
             heartbeat_at: now.clone(),
             updated_at: now,

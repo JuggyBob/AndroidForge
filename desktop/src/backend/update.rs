@@ -273,7 +273,7 @@ pub fn stage_cli_update(check: &UpdateCheck) -> Result<PathBuf> {
 
 /// Replace a CLI executable with a staged executable. The previous binary is
 /// kept as a `.bak-<timestamp>` file and restored if validation fails.
-pub fn install_staged_cli(staged: &Path, target: &Path) -> Result<PathBuf> {
+pub fn install_staged_cli(staged: &Path, target: &Path, expected_version: &str) -> Result<PathBuf> {
     if !staged.is_file() {
         return Err(DesktopError::Update(format!(
             "staged executable does not exist: {}",
@@ -306,7 +306,7 @@ pub fn install_staged_cli(staged: &Path, target: &Path) -> Result<PathBuf> {
         }
         DesktopError::Update(format!("could not install the validated CLI: {error}"))
     })?;
-    let version = match CliRunner::new(target.to_path_buf()).version() {
+    let installed_version = match CliRunner::new(target.to_path_buf()).version() {
         Ok(version) => version,
         Err(error) => {
             let _ = std::fs::remove_file(target);
@@ -318,7 +318,18 @@ pub fn install_staged_cli(staged: &Path, target: &Path) -> Result<PathBuf> {
             )));
         }
     };
-    let _ = version;
+    // Exit status alone is not validation: the installed binary must report
+    // the exact version that was staged and checked before the copy. A file
+    // swapped between staging and install fails here and rolls back.
+    if installed_version != expected_version {
+        let _ = std::fs::remove_file(target);
+        if had_target {
+            let _ = std::fs::rename(&backup, target);
+        }
+        return Err(DesktopError::Update(format!(
+            "installed CLI reports {installed_version}, expected {expected_version}; rolled back"
+        )));
+    }
     Ok(backup)
 }
 
@@ -362,7 +373,7 @@ mod tests {
         std::fs::write(&target, b"previous-cli").unwrap();
         std::fs::write(&staged, b"not-a-valid-executable").unwrap();
 
-        let result = install_staged_cli(&staged, &target);
+        let result = install_staged_cli(&staged, &target, env!("CARGO_PKG_VERSION"));
         assert!(
             result.is_err(),
             "invalid staged binaries must not be installed"

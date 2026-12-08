@@ -298,14 +298,20 @@ impl Runner {
         })?;
         let pid = child.id().unwrap_or(0);
 
-        let stdout_task = child
-            .stdout
-            .take()
-            .map(|stdout| tokio::spawn(drain_stream(stdout, spec.max_stdout)));
-        let stderr_task = child
-            .stderr
-            .take()
-            .map(|stderr| tokio::spawn(drain_stream(stderr, spec.max_stderr)));
+        // Readers publish into shared captures as they go. If a grandchild
+        // (for example a Gradle daemon) inherits the pipe and keeps it open
+        // after the direct child exits or is killed, the grace timeout below
+        // returns the partial snapshot instead of discarding all output.
+        let stdout_capture = StreamCapture::shared();
+        let stderr_capture = StreamCapture::shared();
+        let stdout_task = child.stdout.take().map(|stdout| {
+            let capture = stdout_capture.clone();
+            tokio::spawn(async move { drain_stream(stdout, spec.max_stdout, capture).await })
+        });
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let capture = stderr_capture.clone();
+            tokio::spawn(async move { drain_stream(stderr, spec.max_stderr, capture).await })
+        });
         let stdin_task = if let Some(input) = spec.stdin.clone() {
             let mut stdin = child.stdin.take();
             Some(tokio::spawn(async move {
@@ -353,8 +359,10 @@ impl Runner {
         if let Some(task) = stdin_task {
             let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
         }
-        let (stdout, stdout_truncated) = join_reader(stdout_task).await;
-        let (stderr, stderr_truncated) = join_reader(stderr_task).await;
+        let (stdout, stdout_truncated) =
+            join_reader(stdout_task, &stdout_capture, spec.max_stdout).await;
+        let (stderr, stderr_truncated) =
+            join_reader(stderr_task, &stderr_capture, spec.max_stderr).await;
 
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let exit_code = status.and_then(|status| status.code());
@@ -390,35 +398,63 @@ impl Runner {
     }
 }
 
-async fn drain_stream<R: AsyncRead + Unpin>(mut stream: R, max: usize) -> (Vec<u8>, bool) {
-    let mut kept = Vec::with_capacity(max.min(64 * 1024));
-    let mut total = 0usize;
+struct StreamCapture {
+    kept: Vec<u8>,
+    total: usize,
+}
+
+impl StreamCapture {
+    fn shared() -> std::sync::Arc<std::sync::Mutex<Self>> {
+        std::sync::Arc::new(std::sync::Mutex::new(Self {
+            kept: Vec::new(),
+            total: 0,
+        }))
+    }
+
+    fn snapshot(
+        capture: &std::sync::Arc<std::sync::Mutex<Self>>,
+        max: usize,
+    ) -> (Vec<u8>, bool) {
+        match capture.lock() {
+            Ok(state) => (state.kept.clone(), state.total > max),
+            Err(_) => (Vec::new(), false),
+        }
+    }
+}
+
+async fn drain_stream<R: AsyncRead + Unpin>(
+    mut stream: R,
+    max: usize,
+    capture: std::sync::Arc<std::sync::Mutex<StreamCapture>>,
+) {
     let mut buf = [0u8; 16 * 1024];
     loop {
         match stream.read(&mut buf).await {
             Ok(0) => break,
             Ok(read) => {
-                total = total.saturating_add(read);
-                if kept.len() < max {
-                    let take = read.min(max - kept.len());
-                    kept.extend_from_slice(&buf[..take]);
+                if let Ok(mut state) = capture.lock() {
+                    state.total = state.total.saturating_add(read);
+                    if state.kept.len() < max {
+                        let take = read.min(max - state.kept.len());
+                        state.kept.extend_from_slice(&buf[..take]);
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    (kept, total > max)
 }
 
-async fn join_reader(task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
-    match task {
-        Some(task) => match tokio::time::timeout(READER_GRACE, task).await {
-            Ok(Ok(result)) => result,
-            _ => (Vec::new(), false),
-        },
-        None => (Vec::new(), false),
+async fn join_reader(
+    task: Option<tokio::task::JoinHandle<()>>,
+    capture: &std::sync::Arc<std::sync::Mutex<StreamCapture>>,
+    max: usize,
+) -> (Vec<u8>, bool) {
+    if let Some(task) = task {
+        let _ = tokio::time::timeout(READER_GRACE, task).await;
     }
+    StreamCapture::snapshot(capture, max)
 }
 
 fn display_command(program: &str, args: &[String]) -> String {

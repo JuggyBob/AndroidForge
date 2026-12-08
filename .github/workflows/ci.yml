@@ -140,8 +140,8 @@ jobs:
           $toolCount = @($tools.tools).Count
           if ($toolCount -ne 221) { throw "MCP schema has $toolCount tools, expected 221" }
 
-          $schemas = @(Get-ChildItem schema -Filter *.json).Count
-          if ($schemas -ne 38) { throw "schema/ has $schemas JSON files, expected 38" }
+          $schemas = @(Get-ChildItem crates/androidforge-schemas/schema -Filter *.json).Count
+          if ($schemas -ne 38) { throw "crates/androidforge-schemas/schema has $schemas JSON files, expected 38" }
           Write-Host "Catalog drift check passed: $commands commands, $toolCount tools, $schemas schemas"
       - uses: actions/upload-artifact@v4
         with:

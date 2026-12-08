@@ -6,7 +6,15 @@ the 1.0 line is the supported stable contract. Historical pre-1.0 entries are pr
 
 ## [Unreleased]
 
-No unreleased changes. See [1.1.0](#110---2026-11-25) for the current release.
+## [1.1.1] - 2026-12-08
+
+**Correctness and safety fix pass.** Closes #5, #6, #7, #8, #9, #10, #11, #12, #13, #14, #15 and #16,
+plus the four High architecture findings: fail-closed UI taps with effect verification, session
+dry-run safety, scoped physical-flag guidance, compact failure profiles, file-based build/MCP
+execution, scroll and capture-region semantics, instrumentation filters/counts, concurrent OEM
+install confirmation, MCP ui.text value handling, emulator death reporting, degraded-tool doctor
+states, and the crates.io-publishable crate layout (`androidforge` CLI package plus
+`androidforge-schemas`). See [v1.1.1 release notes](docs/release-notes/v1.1.1.md).
 
 ## [1.1.0] - 2026-11-25
 
@@ -1432,7 +1440,8 @@ First public alpha of the local-first AndroidForge CLI.
 - Notification/job/alarm/Doze parsing is version-dependent and remains best-effort with raw evidence preserved.
 - No GUI, daemon, cloud, telemetry, HTML reports, visual diff, release publishing or signing automation.
 
-[Unreleased]: https://github.com/JuggyBob/AndroidForge/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/JuggyBob/AndroidForge/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.1
 [1.1.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.0
 [1.0.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.0.0
 [0.13.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v0.13.0

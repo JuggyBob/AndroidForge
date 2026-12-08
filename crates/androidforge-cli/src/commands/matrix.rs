@@ -390,6 +390,7 @@ pub async fn matrix(cli: &Cli, args: &AgentMatrixArgs) -> Result<CommandSuccess>
             profile: args.profile.clone(),
             ttl: args.ttl.clone(),
             port: None,
+            gpu: None,
             headless: true,
             snapshot_save: false,
             wait: false,
@@ -575,10 +576,15 @@ pub async fn matrix(cli: &Cli, args: &AgentMatrixArgs) -> Result<CommandSuccess>
             }
         }
 
-        if !args.keep_sessions
-            && acquisition_mode.as_deref() != Some("existing_session")
-            && let Some(session_id) = &session_id
-        {
+        // Keep sessions this target did not create: session ensure reports
+        // reused_session/attached_existing for those (existing_session is
+        // the dry-run/agent spelling). Only launched_emulator (or an unknown
+        // mode with a session we acquired) is released during cleanup.
+        let keep_existing_session = matches!(
+            acquisition_mode.as_deref(),
+            Some("existing_session" | "reused_session" | "attached_existing")
+        );
+        if !args.keep_sessions && !keep_existing_session && let Some(session_id) = &session_id {
             target_result.cleanup = release_matrix_session(&ctx, session_id, &owner).await?;
         } else {
             target_result.cleanup = if args.keep_sessions {

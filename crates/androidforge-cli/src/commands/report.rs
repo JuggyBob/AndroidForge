@@ -1497,6 +1497,13 @@ async fn prune(ctx: &CliContext, args: &crate::cli::ReportPruneArgs) -> Result<C
         .with_suggestion("Use --dry-run to preview which runs would be deleted."));
     }
     let runs = list_runs(&ctx.paths.artifacts_dir)?;
+    // Never prune the currently active run: its pointer may be global or
+    // per-session; the running-status check below covers per-session runs
+    // the global lookup cannot see, and this covers the global pointer.
+    let active_run_id = get_active_run(&ctx.paths, None)
+        .ok()
+        .flatten()
+        .map(|active| active.run_id);
     let keep_last = args.keep_last.unwrap_or(0);
     let older_than = match &args.older_than {
         Some(value) => parse_duration(value).map_err(ForgeError::invalid_argument)?,
@@ -1511,6 +1518,9 @@ async fn prune(ctx: &CliContext, args: &crate::cli::ReportPruneArgs) -> Result<C
         if run.status == RunStatus::Running {
             continue;
         }
+        if active_run_id.as_deref() == Some(run.run_id.as_str()) {
+            continue;
+        }
         let age = chrono::DateTime::parse_from_rfc3339(&run.started_at)
             .map(|started| now.signed_duration_since(started.with_timezone(&chrono::Utc)))
             .map(|duration| duration.to_std().unwrap_or_default())
@@ -1519,25 +1529,54 @@ async fn prune(ctx: &CliContext, args: &crate::cli::ReportPruneArgs) -> Result<C
             removable.push(run.clone());
         }
     }
-    let mut deleted = Vec::new();
+    // Validate every deletion target before deleting anything: the recorded
+    // run.path must canonicalize inside the artifacts directory. A tampered
+    // report.json must not turn prune into an arbitrary recursive delete.
+    let base = std::fs::canonicalize(&ctx.paths.artifacts_dir).map_err(|error| {
+        ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!("could not canonicalize artifacts dir: {error}"),
+        )
+    })?;
+    let mut validated: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut unsafe_paths: Vec<String> = Vec::new();
+    let mut missing_paths: Vec<String> = Vec::new();
     for run in &removable {
-        if !ctx.dry_run {
-            let path = ctx.paths.artifacts_dir.join(&run.path);
-            if path.is_dir() {
-                std::fs::remove_dir_all(&path).map_err(|error| {
-                    ForgeError::new(
-                        ErrorCode::ArtifactWriteFailed,
-                        format!("could not delete {}: {error}", path.display()),
-                    )
-                })?;
+        let candidate = ctx.paths.artifacts_dir.join(&run.path);
+        match std::fs::canonicalize(&candidate) {
+            Ok(canonical) if canonical.starts_with(&base) => {
+                validated.push((run.run_id.clone(), canonical));
             }
+            Ok(_) => unsafe_paths.push(run.run_id.clone()),
+            Err(_) => missing_paths.push(run.run_id.clone()),
         }
-        deleted.push(run.run_id.clone());
+    }
+    if !unsafe_paths.is_empty() && !ctx.dry_run {
+        return Err(ForgeError::new(
+            ErrorCode::InvalidArgument,
+            "refusing to prune runs whose recorded paths escape the artifacts directory",
+        )
+        .with_context("unsafe_run_ids", serde_json::json!(unsafe_paths))
+        .with_suggestion("Inspect the affected report.json files; their recorded paths were tampered with or moved."));
+    }
+    let mut deleted = Vec::new();
+    for (run_id, path) in &validated {
+        if !ctx.dry_run {
+            std::fs::remove_dir_all(path).map_err(|error| {
+                ForgeError::new(
+                    ErrorCode::ArtifactWriteFailed,
+                    format!("could not delete {}: {error}", path.display()),
+                )
+            })?;
+        }
+        deleted.push(run_id.clone());
     }
     let result = serde_json::json!({
         "dry_run": ctx.dry_run,
         "deleted_runs": deleted,
-        "kept_runs": runs.len().saturating_sub(removable.len()),
+        "kept_runs": runs.len().saturating_sub(deleted.len()),
+        "unsafe_paths": unsafe_paths,
+        "missing_paths": missing_paths,
         "older_than_seconds": older_than.as_secs(),
         "keep_last": keep_last,
     });

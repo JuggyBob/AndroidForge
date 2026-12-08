@@ -743,6 +743,46 @@ impl ReferenceUse {
 /// session/device. This does not read the hierarchy; the UI manager performs a
 /// final identity check immediately before dispatch.
 #[allow(clippy::too_many_arguments)]
+fn find_ref_in_other_observation(
+    paths: &ForgePaths,
+    session_id: &str,
+    reference: &str,
+    exclude_token: &str,
+) -> Option<Observation> {
+    let dir = observations_dir(paths, session_id);
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<Observation> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if stem == exclude_token {
+            continue;
+        }
+        let Ok(record) = read_json::<ObservationRecord>(&path) else {
+            continue;
+        };
+        if find_reference(&record.observation, reference).is_none() {
+            continue;
+        }
+        let Ok(view) = load_observation(paths, session_id, stem) else {
+            continue;
+        };
+        let candidate = view.observation();
+        let newer = match &best {
+            None => true,
+            Some(current) => candidate.observed_at > current.observed_at,
+        };
+        if newer {
+            best = Some(candidate);
+        }
+    }
+    best
+}
 pub async fn resolve_element_reference(
     ctx: &CliContext,
     session: &Session,
@@ -776,16 +816,43 @@ pub async fn resolve_element_reference(
         .device(device.serial.clone()));
     }
     let Some(node) = find_reference(&observation, reference) else {
+        if let Some(other) =
+            find_ref_in_other_observation(&ctx.paths, &session.id, reference, token)
+        {
+            return Err(ForgeError::new(
+                ErrorCode::ElementRefStale,
+                format!("element reference '{reference}' belongs to observation {} (captured {}, {} ms ago), not current observation {token}", other.token, other.observed_at, other.age_ms),
+            )
+            .with_context_string("ref", reference)
+            .with_context_string("reference", reference)
+            .with_context_string("ref_observation", other.token.clone())
+            .with_context_string("current_observation", token)
+            .with_context_string("ref_observed_at", other.observed_at.clone())
+            .with_context("age_ms", serde_json::json!(other.age_ms))
+            .with_suggestion("A newer observation superseded this ref. Run androidforge ui observe again and re-resolve the node by its new ref or --index; the element may still exist.")
+            .session(session.id.clone())
+            .device(device.serial.clone()));
+        }
+        let current = latest_observation(&ctx.paths, &session.id);
         return Err(ForgeError::new(
             ErrorCode::ElementRefUnknown,
             format!("element reference '{reference}' is not part of observation {token}"),
         )
         .with_context_string("ref", reference)
+        .with_context_string("reference", reference)
         .with_context_string("token", token)
-        .with_suggestion("References are valid only inside the observation that produced them.")
-        .with_suggestion(
-            "Run `androidforge ui observe --session <ID> --json` and choose a new ref.",
+        .with_context_string("ref_observation", token)
+        .with_context_string(
+            "current_observation",
+            current
+                .as_ref()
+                .map(|latest| latest.token.clone())
+                .unwrap_or_else(|| token.to_string()),
         )
+        .with_context_string("observation_observed_at", observation.observed_at.clone())
+        .with_context("observation_age_ms", serde_json::json!(observation.age_ms))
+        .with_suggestion("References are valid only inside the observation that produced them.")
+        .with_suggestion("Run androidforge ui observe again and re-resolve the node by ref or --index; the element may still exist even though this ref does not belong to the current observation.")
         .session(session.id.clone())
         .device(device.serial.clone()));
     };

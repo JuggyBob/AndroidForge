@@ -66,6 +66,7 @@ pub fn spawn_operation(
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" ");
+    let op_timeout = invocation.timeout;
     let mut command_builder = runner.command(invocation);
     let mut child = command_builder.spawn()?;
     let pid = child.id();
@@ -84,13 +85,15 @@ pub fn spawn_operation(
     let title_for_thread = title.clone();
     let command_for_thread = command.clone();
     std::thread::spawn(move || {
-        let status = wait_child(&mut child);
+        let (status, timed_out) = wait_child(&mut child, op_timeout, started);
         let (stdout, stdout_truncated) = out_thread.join().unwrap_or_default();
         let (stderr, stderr_truncated) = err_thread.join().unwrap_or_default();
         let duration_ms = started.elapsed().as_millis() as u64;
-        let cancelled = cancel_thread.load(Ordering::SeqCst);
+        let cancelled = cancel_thread.load(Ordering::SeqCst) || timed_out;
         let envelope = parse_envelope(&stdout, &stderr).ok();
-        let parse_error = if envelope.is_none() {
+        let parse_error = if timed_out && envelope.is_none() {
+            Some(format!("operation timed out after {}s and was terminated", op_timeout.as_secs()))
+        } else if envelope.is_none() {
             Some(if stdout.trim().is_empty() {
                 "CLI produced no JSON output".to_string()
             } else {
@@ -130,12 +133,30 @@ pub fn spawn_operation(
     })
 }
 
-fn wait_child(child: &mut Child) -> Option<std::process::ExitStatus> {
+fn wait_child(
+    child: &mut Child,
+    timeout: Duration,
+    started: Instant,
+) -> (Option<std::process::ExitStatus>, bool) {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => return None,
+            Ok(Some(status)) => return (Some(status), false),
+            Ok(None) => {
+                if !timeout.is_zero() && started.elapsed() >= timeout {
+                    kill_process_tree(child.id());
+                    let grace = Instant::now();
+                    while grace.elapsed() < Duration::from_secs(5) {
+                        match child.try_wait() {
+                            Ok(Some(status)) => return (Some(status), true),
+                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                            Err(_) => return (None, true),
+                        }
+                    }
+                    return (None, true);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return (None, false),
         }
     }
 }
@@ -284,11 +305,27 @@ fn terminate_native_tree(root: u32) -> bool {
 
 #[cfg(not(windows))]
 pub fn kill_process_tree(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-TERM", &format!("-{pid}")])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    fn signal(target: &str, sig: &str) -> bool {
+        Command::new("kill")
+            .args([sig, target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    // CLI children are spawned as process-group leaders, so -<pid> addresses
+    // the whole tree. Fall back to the single pid when no such group exists.
+    let group = format!("-{pid}");
+    let group_ok = signal(&group, "-TERM");
+    let single_ok = signal(&pid.to_string(), "-TERM");
+    if !group_ok && !single_ok {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = signal(&group, "-KILL");
+    let _ = signal(&pid.to_string(), "-KILL");
+    true
 }
 
 #[cfg(test)]

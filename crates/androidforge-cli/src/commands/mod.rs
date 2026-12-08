@@ -56,7 +56,7 @@ pub async fn execute(cli: &Cli) -> Result<CommandSuccess> {
         Command::Agent { command } => agent::agent(cli, command).await,
         Command::Capabilities => doctor::capabilities(cli).await,
         Command::Mcp { command } => mcp::mcp(command),
-        Command::Tools { command } => mcp::tools(cli, command),
+        Command::Tools { command } => mcp::tools(cli, command).await,
         Command::Schema { command } => doctor::schema(command),
         Command::Init(args) => doctor::init(cli, args),
         Command::Config { command } => doctor::config(cli, command).await,

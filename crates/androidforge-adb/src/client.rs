@@ -260,6 +260,30 @@ impl AdbClient {
             .await
     }
 
+    /// Like shell_args but returns the raw output even on non-zero exit or
+    /// timeout, for callers that classify the result themselves (for
+    /// example instrumentation, where a timeout must keep partial output).
+    pub async fn shell_args_unchecked(
+        &self,
+        serial: &str,
+        args: &[String],
+        timeout: Option<Duration>,
+        max_output: Option<usize>,
+    ) -> Result<CommandOutput> {
+        if args.is_empty() {
+            return Err(ForgeError::invalid_argument(
+                "shell command cannot be empty",
+            ));
+        }
+        let remote = args
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.run_raw(Some(serial), &[s("shell"), remote], timeout, max_output)
+            .await
+    }
+
     pub async fn shell_args_with_stdin(
         &self,
         serial: &str,
@@ -293,10 +317,18 @@ impl AdbClient {
         if let Some(max) = max_output {
             spec = spec.max_stdout(max);
         }
-        self.runner
+        let output = self
+            .runner
             .run(spec)
             .await
-            .map_err(|error| map_process_error(error, Some(serial)))
+            .map_err(|error| map_process_error(error, Some(serial)))?;
+        // A non-zero device exit (or a timeout kill) is a failure, exactly as
+        // in run_checked. Returning it as success let callers such as
+        // restore_data treat a failed tar extraction as a successful restore.
+        if !output.success {
+            return Err(map_adb_failure(output, Some(serial), &self.adb));
+        }
+        Ok(output)
     }
 
     pub async fn shell_text(
@@ -865,6 +897,22 @@ impl AdbClient {
         output.success && (lower.contains("connected to") || lower.contains("already connected"))
     }
 
+    fn redact_error_secret(error: ForgeError, secret: &str) -> ForgeError {
+        if secret.is_empty() {
+            return error;
+        }
+        let mut redacted = error;
+        for (key, value) in redacted.body().context.clone() {
+            if let Some(text) = value.as_str() {
+                let cleaned = Self::redact_secret(text, secret);
+                if cleaned != text {
+                    redacted = redacted.with_context_string(key, cleaned);
+                }
+            }
+        }
+        redacted
+    }
+
     fn redact_secret(output: &str, secret: &str) -> String {
         if secret.is_empty() {
             output.to_string()
@@ -888,7 +936,10 @@ impl AdbClient {
         }
         let started = Instant::now();
         let args = vec![s("pair"), endpoint.clone(), code.to_string()];
-        let output = self.run_secret(&args, Duration::from_secs(60)).await?;
+        let output = match self.run_secret(&args, Duration::from_secs(60)).await {
+            Ok(output) => output,
+            Err(error) => return Err(Self::redact_error_secret(error, code)),
+        };
         let stdout = Self::redact_secret(&output.stdout_text(), code);
         let stderr = Self::redact_secret(&output.stderr_text(), code);
         let combined = format!("{}\n{}", stdout, stderr);
@@ -1069,11 +1120,45 @@ fn fill_from_properties(
     } else {
         "booting".to_string()
     });
-    if let Some(kind) = properties.get("ro.kernel.qemu")
-        && kind == "1"
-    {
+    // ro.kernel.qemu=1 alone is device-reported data and must never promote
+    // a physical device to Emulator: that classification short-circuits the
+    // physical-consent gates. Require an emulator serial or corroborating
+    // emulator hardware/product properties as well.
+    if device_is_emulator(&device.serial, properties) {
         device.kind = DeviceKind::Emulator;
     }
+}
+
+/// True when a device should be classified as an emulator. An
+/// emulator-<port> serial is conclusive. Otherwise ro.kernel.qemu=1 must
+/// be corroborated by emulator hardware/product properties, so a physical
+/// device that merely reports ro.kernel.qemu=1 stays physical.
+fn device_is_emulator(
+    serial: &str,
+    properties: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    if serial.starts_with("emulator-") {
+        return true;
+    }
+    let qemu = properties
+        .get("ro.kernel.qemu")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    if !qemu {
+        return false;
+    }
+    let hardware = properties
+        .get("ro.hardware")
+        .into_iter()
+        .chain(properties.get("ro.boot.hardware"))
+        .chain(properties.get("ro.product.name"))
+        .chain(properties.get("ro.product.device"))
+        .map(|value| value.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    ["ranchu", "goldfish", "qemu", "cuttlefish", "sdk_gphone", "emulator"]
+        .iter()
+        .any(|marker| hardware.contains(marker))
 }
 
 fn parse_screen_on(output: &str) -> Option<bool> {
@@ -1255,14 +1340,22 @@ fn map_adb_failure(
     } else {
         ErrorCode::CommandFailed
     };
-    let exit = output
-        .exit_code
-        .map(|code| code.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let message = format!("ADB command failed with exit code {exit}");
+    let timed_out = output.timed_out;
+    let message = if timed_out {
+        "ADB command timed out".to_string()
+    } else {
+        format!(
+            "ADB command failed with exit code {}",
+            output.exit_code.unwrap_or(-1)
+        )
+    };
     let mut forge = ForgeError::new(code, message)
-        .with_context_string("adb", adb.to_string_lossy().into_owned())
-        .with_context_string("exit_code", exit);
+        .with_context_string("adb", adb.to_string_lossy().into_owned());
+    if timed_out {
+        forge = forge.with_context("timed_out", serde_json::Value::Bool(true));
+    } else if let Some(exit) = output.exit_code {
+        forge = forge.with_context("exit_code", serde_json::json!(exit));
+    }
     if !stderr.trim().is_empty() {
         forge = forge.with_context_string("stderr", truncate_context(stderr.trim()));
     }
@@ -1332,6 +1425,21 @@ mod tests {
         assert_eq!(parse_keyboard_shown("mInputShown=true\n"), Some(true));
         assert_eq!(parse_keyboard_shown("mInputShown=false\n"), Some(false));
         assert_eq!(parse_keyboard_shown("no input method data"), None);
+    }
+
+    #[test]
+    fn qemu_property_alone_never_classifies_a_physical_device_as_emulator() {
+        let mut props = std::collections::BTreeMap::new();
+        props.insert("ro.kernel.qemu".to_string(), "1".to_string());
+        props.insert("ro.hardware".to_string(), "qcom".to_string());
+        props.insert("ro.product.name".to_string(), "poco_x4_gt".to_string());
+        assert!(!device_is_emulator("R58M123456A", &props));
+        assert!(device_is_emulator("emulator-5554", &props));
+        props.insert("ro.hardware".to_string(), "ranchu".to_string());
+        assert!(device_is_emulator("R58M123456A", &props));
+        props.remove("ro.kernel.qemu");
+        props.insert("ro.hardware".to_string(), "qcom".to_string());
+        assert!(!device_is_emulator("R58M123456A", &props));
     }
 
     #[test]

@@ -49,6 +49,15 @@ pub async fn capture(ctx: &CliContext, command: &CaptureCommand) -> Result<Comma
 }
 
 async fn screenshot(ctx: &CliContext, args: &CaptureScreenshotArgs) -> Result<CommandSuccess> {
+    if args.region.is_some() && args.compare.is_none() {
+        return Err(ForgeError::new(
+            ErrorCode::FlagRequiresCompare,
+            "capture screenshot --region is only meaningful with --compare; without a baseline the region would be silently ignored",
+        )
+        .with_suggestion(
+            "Pass --compare <baseline.png> to compare region x1,y1,x2,y2, or drop --region for a full-screen screenshot. There is no standalone crop path.",
+        ));
+    }
     let session = ctx.load_session(true)?;
     let device = ctx.resolve_device(session.as_ref()).await?;
     let serial = device.serial.clone();
@@ -382,6 +391,30 @@ pub async fn diagnostics(ctx: &CliContext, command: &DiagnosticsCommand) -> Resu
     }
 }
 
+/// Apply the configured redactor to every string in a result value. Disk
+/// artifacts are redacted at write time, but structured fields (crash
+/// evidence, focused nodes, notification excerpts) were previously emitted
+/// verbatim into the JSON envelope.
+pub(crate) fn redact_json_strings(
+    value: &mut serde_json::Value,
+    redactor: &androidforge_core::redact::Redactor,
+) {
+    match value {
+        serde_json::Value::String(text) => *text = redactor.redact(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_strings(item, redactor);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, item) in map.iter_mut() {
+                redact_json_strings(item, redactor);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn collect(ctx: &CliContext, args: &DiagnosticsCollectArgs) -> Result<CommandSuccess> {
     let session = ctx.load_session(true)?;
     let device = ctx.resolve_device(session.as_ref()).await?;
@@ -427,7 +460,9 @@ async fn collect(ctx: &CliContext, args: &DiagnosticsCollectArgs) -> Result<Comm
                     .unwrap_or_default(),
                 result.warnings.len()
             );
-            let mut success = success("diagnostics.collect", serde_json::to_value(&result)?, human)
+            let mut result_value = serde_json::to_value(&result)?;
+            redact_json_strings(&mut result_value, &ctx.redactor());
+            let mut success = success("diagnostics.collect", result_value, human)
                 .with_artifacts(result.artifacts)
                 .with_optional_session(session.as_ref().map(|session| session.id.clone()))
                 .with_device(serial.clone());
@@ -1108,19 +1143,6 @@ async fn launch(ctx: &CliContext, args: &CaptureLaunchArgs) -> Result<CommandSuc
                 &cancellation,
             )
             .await?;
-            let expectation = FirstFrameExpectation::from(&options);
-            let assertion = match assert_first_frame(&result, &expectation) {
-                Ok(assertion) => assertion,
-                Err(error) => {
-                    return Err(error
-                        .with_context("status", json!(result.status.as_str()))
-                        .with_context("frames_captured", json!(result.frames_captured))
-                        .with_context("first_app_frame_ms", json!(result.first_app_frame_ms))
-                        .with_context("first_frame_rgb", json!(&result.first_frame_rgb))
-                        .with_context("dominant_color", json!(&result.dominant_color))
-                        .with_context("no_frame_reason", json!(&result.no_frame_reason)));
-                }
-            };
             let artifacts = run
                 .report
                 .artifacts
@@ -1133,6 +1155,20 @@ async fn launch(ctx: &CliContext, args: &CaptureLaunchArgs) -> Result<CommandSuc
                 })
                 .cloned()
                 .collect::<Vec<ArtifactRef>>();
+            let expectation = FirstFrameExpectation::from(&options);
+            let assertion = match assert_first_frame(&result, &expectation) {
+                Ok(assertion) => assertion,
+                Err(error) => {
+                    return Err(error
+                        .with_context("status", json!(result.status.as_str()))
+                        .with_context("frames_captured", json!(result.frames_captured))
+                        .with_context("first_app_frame_ms", json!(result.first_app_frame_ms))
+                        .with_context("first_frame_rgb", json!(&result.first_frame_rgb))
+                        .with_context("dominant_color", json!(&result.dominant_color))
+                        .with_context("no_frame_reason", json!(&result.no_frame_reason))
+                        .with_artifacts(artifacts));
+                }
+            };
             let mut result_json = serde_json::to_value(&result)?;
             if let Some(object) = result_json.as_object_mut() {
                 object.insert("assertion".to_string(), serde_json::to_value(&assertion)?);
@@ -1181,20 +1217,28 @@ fn parse_point(value: &str, flag: &str) -> Result<(u32, u32)> {
 }
 
 fn parse_region_wh(value: &str) -> Result<ui_color::Region> {
+    // One region convention everywhere: x1,y1,x2,y2 device pixels. (This used
+    // to be x,y,w,h here while screenshot/baseline/ui used x1,y1,x2,y2, so the
+    // same four numbers sampled a different rectangle on assert-color.)
     let parts = value.split(',').map(str::trim).collect::<Vec<_>>();
+    let invalid = |message: &str| {
+        ForgeError::new(ErrorCode::RegionInvalid, message.to_string()).with_suggestion(
+            "Use --region x1,y1,x2,y2 with x2>x1 and y2>y1, for example --region 70,720,1010,965.",
+        )
+    };
     if parts.len() != 4 {
-        return Err(ForgeError::invalid_argument(
-            "--region must be four device-pixel integers: x,y,w,h",
-        ));
+        return Err(invalid("--region must be four device-pixel integers: x1,y1,x2,y2"));
     }
     let parsed = parts
         .iter()
         .map(|part| part.parse::<u32>())
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| {
-            ForgeError::invalid_argument("--region must be four device-pixel integers: x,y,w,h")
-        })?;
-    ui_color::Region::new(parsed[0], parsed[1], parsed[2], parsed[3])
+        .map_err(|_| invalid("--region must be four device-pixel integers: x1,y1,x2,y2"))?;
+    let (x1, y1, x2, y2) = (parsed[0], parsed[1], parsed[2], parsed[3]);
+    if x2 <= x1 || y2 <= y1 {
+        return Err(invalid("--region needs x2>x1 and y2>y1"));
+    }
+    ui_color::Region::new(x1, y1, x2 - x1, y2 - y1)
 }
 
 /// Resolve the colour to assert from a decoded screenshot. Kept pure so
@@ -2409,6 +2453,7 @@ async fn logcat_start(ctx: &CliContext, args: &LogcatStartArgs) -> Result<Comman
             ctx.trace,
             ctx.config.file.diagnostics.logcat_max_seconds,
             ctx.config.file.diagnostics.max_log_bytes,
+            scope.implicit,
         )
         .await;
     match result {
@@ -2569,8 +2614,12 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
                 object.insert("redaction_applied".to_string(), serde_json::json!(true));
             }
             run.finish_step_success(step, value.clone(), artifacts.clone())?;
-            run.finalize_pass()?;
-            clear_active_run(&ctx.paths, Some(&session.id))?;
+            if state.finalize_on_stop {
+                run.finalize_pass()?;
+                clear_active_run(&ctx.paths, Some(&session.id))?;
+            } else {
+                run.save()?;
+            }
             Ok(success(
                 "diagnostics.logcat.stop",
                 value,
@@ -2586,7 +2635,11 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
         }
         Err(error) => {
             let _ = run.finish_step_failure(step, &error, Vec::new());
-            let _ = run.finalize_failure(&error);
+            if state.finalize_on_stop {
+                let _ = run.finalize_failure(&error);
+            } else {
+                let _ = run.save();
+            }
             Err(error)
         }
     }
@@ -2631,9 +2684,11 @@ async fn crashes(ctx: &CliContext, package: &str) -> Result<CommandSuccess> {
                 Some("Crash/ANR/process-death report"),
                 &serde_json::to_string_pretty(&report).unwrap_or_default(),
             )?;
+            let mut report_value = serde_json::to_value(&report)?;
+            redact_json_strings(&mut report_value, &ctx.redactor());
             Ok(success(
                 "diagnostics.crashes",
-                serde_json::to_value(&report)?,
+                report_value,
                 format!(
                     "{} crash/ANR event(s) for {package} (best effort).\n",
                     report.events.len()
@@ -2755,6 +2810,16 @@ mod tests {
             message: message.to_string(),
             raw: format!("11-15 10:00:00.000  {process}  1300 I/{tag}: {message}"),
         }
+    }
+
+    #[test]
+    fn region_parsing_uses_x1_y1_x2_y2_everywhere() {
+        // The issue reproduction: 70,720,1010,965 must mean the rectangle
+        // from (70,720) to (1010,965), not width 1010 / height 965.
+        let region = parse_region_wh("70,720,1010,965").expect("region");
+        assert_eq!((region.x, region.y, region.width, region.height), (70, 720, 940, 245));
+        assert!(parse_region_wh("1010,965,70,720").is_err());
+        assert!(parse_region_wh("1,2,3").is_err());
     }
 
     #[test]

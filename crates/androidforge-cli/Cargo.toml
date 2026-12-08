@@ -1,5 +1,5 @@
 [package]
-name = "androidforge-cli"
+name = "androidforge"
 version.workspace = true
 license.workspace = true
 edition.workspace = true
@@ -7,7 +7,10 @@ rust-version.workspace = true
 authors.workspace = true
 description = "AndroidForge command-line interface"
 repository.workspace = true
-publish = false
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "androidforge"
@@ -15,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 androidforge-core.workspace = true
+androidforge-schemas.workspace = true
 androidforge-process.workspace = true
 androidforge-adb.workspace = true
 androidforge-emulator.workspace = true

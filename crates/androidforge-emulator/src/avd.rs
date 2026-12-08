@@ -470,6 +470,19 @@ pub async fn create_avd(
     result.success = output.success;
     result.stdout = Some(output.stdout_text());
     result.stderr = Some(output.stderr_text());
+    // Exit 0 alone is not creation proof: confirm the AVD inventory/ini
+    // actually appeared before reporting success.
+    if output.success
+        && let Some(home) = &toolchain.avd_home
+        && !home.join(format!("{}.ini", request.name)).is_file()
+    {
+        result.success = false;
+        result.notes.push(format!(
+            "avdmanager exited 0 but AVD '{}' was not found in {}; creation was not confirmed",
+            request.name,
+            home.display()
+        ));
+    }
     if !output.success {
         result.notes.push(format!(
             "avdmanager exited with code {}; no AVD creation was confirmed",

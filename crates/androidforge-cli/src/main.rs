@@ -114,6 +114,42 @@ async fn run() -> i32 {
             }
         };
     }
+    // Streaming commands bypass the envelope writer below, so envelope-only
+    // global flags must fail closed here instead of being silently ignored.
+    // The empty---fields guard also applies: an empty keep-set would trim
+    // every result to {} once the stream ends.
+    {
+        let is_streaming = matches!(
+            &cli.command,
+            cli::Command::Diagnostics {
+                command: cli::DiagnosticsCommand::Logcat {
+                    command: cli::LogcatCommand::Watch(_),
+                },
+            } | cli::Command::Run {
+                command: cli::RunCommand::Events(_),
+            }
+        );
+        if is_streaming {
+            let fields_empty = cli.fields.as_ref().is_some_and(|fields| {
+                fields
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .count()
+                    == 0
+            });
+            let unsupported = cli.stats || cli.fields.is_some() || compact::resolve(&cli).is_compact();
+            if fields_empty || unsupported {
+                let error = ForgeError::new(
+                    ErrorCode::InvalidArgument,
+                    "--stats/--fields/--output-profile are not supported with streaming commands (logcat watch, run events)",
+                )
+                .with_suggestion("Streaming output is written verbatim; drop the envelope flags or use the non-streaming form of the command.");
+                eprintln!("[androidforge] {}", error.message());
+                return error.exit_code();
+            }
+        }
+    }
     if let cli::Command::Diagnostics {
         command:
             cli::DiagnosticsCommand::Logcat {

@@ -1814,7 +1814,7 @@ mod tests {
     fn schema_validator(name: &str) -> jsonschema::Validator {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("..")
+            .join("androidforge-schemas")
             .join("schema")
             .join(name);
         let bytes = std::fs::read(&path).unwrap_or_else(|error| {

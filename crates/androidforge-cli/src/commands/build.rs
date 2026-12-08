@@ -21,7 +21,7 @@ use androidforge_core::output::CommandSuccess;
 use androidforge_core::util::{
     ensure_dir, new_run_token, now_rfc3339, parse_duration, sha256_hex, slugify, write_atomic,
 };
-use androidforge_process::{CommandOutput, CommandSpec, Runner, SPAWN_FAILURE_EXIT_CODE};
+use androidforge_process::{CommandOutput, CommandSpec, SPAWN_FAILURE_EXIT_CODE};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -577,6 +577,118 @@ pub fn resolve_options(ctx: &CliContext, request: &BuildRequest) -> Result<Build
 /// Execute a configured build. A successful build resolves its APK through the
 /// same deterministic logic as `apk resolve`; any failure is returned as a
 /// `ForgeError` with stable structured context and a persisted redacted log.
+/// Execute a build command with stdout/stderr redirected to temp files.
+///
+/// Pipes are unsafe here: a Gradle build spawns or reuses a long-lived
+/// daemon that inherits the child's stdout/stderr handles. With pipes, the
+/// daemon keeps the read end open after the build client exits and capture
+/// appears to hang indefinitely. Files have no reader to block on; the
+/// direct child is waited on with the configured timeout, the whole tree
+/// is killed on expiry, and partial output is read back from disk.
+async fn run_spec_to_files(spec: &CommandSpec) -> std::io::Result<CommandOutput> {
+    use std::process::Stdio;
+
+    fn read_capped(path: &std::path::Path, max: usize) -> (Vec<u8>, bool) {
+        match std::fs::read(path) {
+            Ok(mut bytes) => {
+                let truncated = bytes.len() > max;
+                bytes.truncate(max);
+                (bytes, truncated)
+            }
+            Err(_) => (Vec::new(), false),
+        }
+    }
+
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir().join(format!("androidforge-build-{unique}"));
+    std::fs::create_dir_all(&dir)?;
+    let stdout_path = dir.join("stdout.log");
+    let stderr_path = dir.join("stderr.log");
+    let stdout_file = std::fs::File::create(&stdout_path)?;
+    let stderr_file = std::fs::File::create(&stderr_path)?;
+    let mut command = std::process::Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file.try_clone()?))
+        .stderr(Stdio::from(stderr_file.try_clone()?));
+    if let Some(cwd) = &spec.cwd {
+        command.current_dir(cwd);
+    }
+    for (key, value) in &spec.env {
+        match value {
+            Some(value) => {
+                command.env(key, value);
+            }
+            None => {
+                command.env_remove(key);
+            }
+        }
+    }
+    if spec.hide_window {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    let started = Instant::now();
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if started.elapsed() < spec.timeout => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            None => {
+                timed_out = true;
+                androidforge_process::kill_tree(pid);
+                let grace = Instant::now();
+                let mut final_status = None;
+                while grace.elapsed() < Duration::from_secs(5) {
+                    if let Some(status) = child.try_wait()? {
+                        final_status = Some(status);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                break final_status;
+            }
+        }
+    };
+    let duration_ms = started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let (stdout, stdout_truncated) = read_capped(&stdout_path, spec.max_stdout);
+    let (stderr, stderr_truncated) = read_capped(&stderr_path, spec.max_stderr);
+    drop(stdout_file);
+    drop(stderr_file);
+    let _ = std::fs::remove_dir_all(&dir);
+    let success = status.map(|status| status.success()).unwrap_or(false) && !timed_out;
+    Ok(CommandOutput {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        exit_code: status.and_then(|status| status.code()),
+        success,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        duration_ms,
+        timed_out,
+    })
+}
 pub async fn run_build(ctx: &CliContext, request: &BuildRequest) -> Result<BuildOutcome> {
     let options = resolve_options(ctx, request)?;
     if options.dry_run {
@@ -585,7 +697,7 @@ pub async fn run_build(ctx: &CliContext, request: &BuildRequest) -> Result<Build
 
     let started = Instant::now();
     let spec = command_spec(&options, ctx.trace);
-    let output = match Runner::new(ctx.trace).run(spec).await {
+    let output = match run_spec_to_files(&spec).await {
         Ok(output) => output,
         Err(error) => {
             let mut outcome = BuildOutcome::dry_run(&options, request.module.as_deref());
