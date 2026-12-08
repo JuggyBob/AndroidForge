@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/JuggyBob/AndroidForge/releases/download/v1.1.1/androidforge-desktop-windows-x86_64.zip",
-      "hash": "7063020f84c2633529c20ed03fab9f064c467fac74d4921e37511d4e9c19cf1a"
+      "hash": "f232fd9d23b46f8ee73e85bfad8368c1785fadb8e7b036f8cfc6ab5dbf22f604"
     }
   },
   "bin": [
