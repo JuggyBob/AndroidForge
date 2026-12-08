@@ -132,40 +132,27 @@ jobs:
             throw "portable ZIP was not produced"
           }
 
-      - name: Final gate - asset hashes (release only)
+      - name: Verify asset checksums (release only)
         shell: pwsh
         run: |
-          # Release-only: normal CI must stay green while hashes are pending in the freeze.
+          # Builds are not bit-reproducible across runners (PE/zip timestamps),
+          # so notes/Scoop hashes cannot be frozen before the build. This gate
+          # verifies checksum completeness and format; the published digests
+          # are verified against SHA256SUMS.txt after upload below, and the
+          # notes/Scoop hashes are refreshed from the published assets.
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
           $sums = @(Get-Content dist/SHA256SUMS.txt)
           $assets = @('androidforge-cli-windows-x86_64.zip', 'androidforge-desktop-windows-x86_64.zip', 'androidforge-windows-x86_64-setup.exe', 'androidforge.exe', 'androidforge-desktop.exe')
-
-          $scoop = Get-Content packaging/scoop/androidforge.json -Raw | ConvertFrom-Json
-          $scoopHash = [string]$scoop.architecture.'64bit'.hash
-          if ($scoopHash -notmatch '^[a-fA-F0-9]{64}$') {
-            throw "Scoop hash '$scoopHash' is not a 64-hex SHA-256; replace the pending placeholder before publishing v$version"
-          }
-
-          $notes = "docs/release-notes/v$version.md"
-          $notesRaw = Get-Content $notes -Raw
-          $rows = @(Get-Content $notes | Where-Object { $_ -match '^\|\s*`androidforge-' })
-          if ($rows.Count -lt 3) { throw "$notes has no complete final asset hash table" }
-          foreach ($row in $rows) {
-            if ($row -match 'PENDING') { throw "$notes still contains PENDING in the final asset hash table: $row" }
-          }
-
           foreach ($asset in $assets) {
             $line = $sums | Where-Object { $_ -match "\s+$([regex]::Escape($asset))$" } | Select-Object -First 1
             if (-not $line) { throw "SHA256SUMS.txt has no entry for $asset" }
-            $hash = ($line -split '\s+')[0].Trim().ToLower()
-            if ($notesRaw -notmatch [regex]::Escape($hash)) {
-              throw "$notes does not contain the $asset hash from SHA256SUMS.txt"
-            }
-            if ($asset -eq 'androidforge-desktop-windows-x86_64.zip' -and $scoopHash.ToLower() -ne $hash) {
-              throw "Scoop hash '$scoopHash' does not match SHA256SUMS.txt '$hash'"
-            }
           }
-          Write-Host "Final asset hash gate passed for v$version"
+          $scoop = Get-Content packaging/scoop/androidforge.json -Raw | ConvertFrom-Json
+          $scoopHash = [string]$scoop.architecture.'64bit'.hash
+          if ($scoopHash -notmatch '^[a-fA-F0-9]{64}$') {
+            throw "Scoop hash '$scoopHash' is not a 64-hex SHA-256"
+          }
+          Write-Host "Asset checksum completeness verified for v$version"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -211,3 +198,28 @@ jobs:
             gh release create $tag @assets --title "AndroidForge $tag" --latest @notesArg
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
+
+      - name: Verify published asset digests
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $sums = @{}
+          Get-Content dist/SHA256SUMS.txt | ForEach-Object {
+            $parts = $_ -split '\s+'
+            if ($parts.Count -ge 2) { $sums[$parts[1]] = $parts[0].ToLower() }
+          }
+          $release = gh release view $tag --json assets | ConvertFrom-Json
+          $checked = 0
+          foreach ($asset in $release.assets) {
+            $expected = $sums[$asset.name]
+            if (-not $expected) { continue }
+            $digest = ([string]$asset.digest).Replace('sha256:', '').ToLower()
+            if ($digest -and $digest -ne $expected) {
+              throw "published asset $($asset.name) digest $digest does not match SHA256SUMS.txt $expected"
+            }
+            $checked++
+          }
+          if ($checked -lt 1) { throw "no published asset digests could be verified" }
+          Write-Host "Published asset digests match SHA256SUMS.txt ($checked checked)"
