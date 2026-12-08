@@ -6,10 +6,11 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Status: Stable](https://img.shields.io/badge/status-stable-green.svg)](#project-status)
 
-> **Stable `v1.1.0`.** AndroidForge is usable today for emulator-driven development and agent
+> **Stable `v1.1.1`.** AndroidForge is usable today for emulator-driven development and agent
 > workflows. Windows is the tested host; physical-device Maestro flows, instrumentation, snapshot
 > restore and root-only operations are not yet fully validated. Read [Project status](#project-status)
-> and the [v1.1.0 release notes](docs/release-notes/v1.1.0.md) before relying on it.
+> and the [v1.1.1 release notes](docs/release-notes/v1.1.1.md) before relying on it. The CLI is also
+> on crates.io: `cargo install androidforge`.
 
 AndroidForge is a local-first Rust toolkit: a single native CLI for automation plus an optional native
 desktop cockpit for humans. The CLI gives an AI coding agent a reliable way to acquire an Android
@@ -98,7 +99,41 @@ environment-validation state visible when they were captured. See
 
 ![Failure triage](docs/screenshots/v1.0.0/05-triage.png)
 
-## What is new in v1.1.0
+## What is new in v1.1.1
+
+**Correctness and safety fix pass.** v1.1.1 closes #5–#16 plus the four High architecture findings.
+The envelope and report schema stay at `1`; behaviour changes only where the previous behaviour was
+wrong or unsafe.
+
+Closes #5, #6, #7, #8, #9, #10, #11, #12, #13, #14, #15, #16.
+
+- **Fail-closed UI actions:** `ui tap`/`ui long-press` refuse non-clickable targets
+  (`E_ELEMENT_NOT_ACTIONABLE`, explicit `--allow-non-clickable` opt-in), vanished targets return
+  `E_TARGET_DISAPPEARED`, stale dumps return `E_HIERARCHY_STALE`, and `--expect-effect` /
+  `--fail-on-no-change` verify the observed effect. `ui tap --fast` is the transient-UI path.
+- **Session and consent safety:** `session release/stop/restart --dry-run` no longer mutates
+  anything; no implicit device preparation without `--prepare`; physical-blocked errors lead with
+  the scoped `--allow-physical-*` flag; dead-emulator reporting and `session ensure` recovery;
+  `--gpu` start flag.
+- **No more pipe hangs:** `androidforge build` and the MCP server redirect output to temp files, so
+  Gradle/adb daemons inheriting handles cannot block capture; timeouts kill the process tree and
+  keep partial output. MCP limits honour each tool's own `--timeout`.
+- **Scroll and capture semantics:** `ui scroll` fails closed on ambiguous containers (candidate list
+  included), `--gesture-region` is the explicit swipe rectangle, `scroll-to` reports
+  requested/performed swipes honestly, `capture screenshot --region` requires `--compare`, and
+  `capture assert-color`/`contrast` regions use `x1,y1,x2,y2` like every other command.
+- **Tests, install and MCP:** `test instrumentation` passes `Class#method` as one filter and returns
+  structured counts with `E_INSTRUMENTATION_TIMEOUT`; the MIUI install-confirmation watcher taps
+  while the install streams and never taps denial buttons; MCP `ui.text` takes the typed string in
+  `value` (selector `text` stays a matcher).
+- **Doctor and brief:** broken Java/Maestro probes report degraded with a machine-readable reason
+  instead of false-positive available; `agent brief --serial` honours the serial without a session.
+- **Distribution:** the CLI is published to crates.io (`cargo install androidforge`) as the
+  `androidforge` package plus its internal `androidforge-*` library crates and
+  `androidforge-schemas`; the desktop app remains Windows-only via GitHub releases. Future releases
+  publish to crates.io via GitHub Actions trusted publishing (OIDC, no stored tokens).
+
+## What is new in v1.1.0 (previous release)
 
 **Verification primitives and safer agent evidence.** v1.1.0 is an additive release: the envelope
 and report schema stay at `1`, existing commands keep their behaviour, and the `device` alias for
@@ -170,7 +205,7 @@ environment failure; missing Maestro is a warning.
 
 ### Download a release
 
-1. Open [Releases](https://github.com/JuggyBob/AndroidForge/releases) or the current [v1.1.0 release](https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.0).
+1. Open [Releases](https://github.com/JuggyBob/AndroidForge/releases) or the current [v1.1.1 release](https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.1). Rust users can instead run `cargo install androidforge`.
 2. Choose an asset and verify it with `SHA256SUMS.txt`:
    - `androidforge-desktop-windows-x86_64.zip` - portable `androidforge.exe` + `androidforge-desktop.exe`, docs and license;
    - `androidforge-windows-x86_64-setup.exe` - per-user Windows installer with both executables, Start Menu shortcut and uninstaller;
@@ -191,7 +226,7 @@ The two standalone EXEs are the exact binaries bundled in the ZIPs and installer
 cockpit requires that adjacency. The desktop searches for the CLI beside itself, then a configured path,
 then the development build, then `PATH`. Open Settings to point at a different CLI or workspace.
 
-Both executables follow the same `1.1.0` version line. The desktop requires an exact CLI version match and refuses a CLI whose version or JSON schema it does not understand rather than guessing.
+Both executables follow the same `1.1.1` version line. The desktop requires an exact CLI version match and refuses a CLI whose version or JSON schema it does not understand rather than guessing.
 
 > **Unsigned binaries.** The release assets are intentionally unsigned. Windows SmartScreen may warn on first launch. AndroidForge does not include a code-signing certificate or claim a verified publisher identity. Verify the published SHA-256 checksums before running downloaded files.
 
@@ -414,7 +449,20 @@ See [SECURITY.md](SECURITY.md) for the full threat model.
 
 ## Project status
 
-**`v1.1.0` — release gate complete for the supported scope.** The full-workspace gate passed:
+**`v1.1.1` - correctness and safety fix pass, release gate complete for the supported scope.**
+The full-workspace gate passed again for 1.1.1: fmt clean, strict workspace clippy clean,
+`cargo test --locked --workspace` green across all suites, and `cargo deny check advisories bans
+licenses sources` passed (serde_json and pin-project-lite updated past RUSTSEC-2026-0649/0650/0659
+and the yanked-crate finding; stale advisory ignores removed). The 1.1.1 build still exposes
+219 catalog commands, 221 MCP tools and 38/38 schemas, and the CLI reports `androidforge 1.1.1`.
+On the approved POCO X4 GT, a 1.1.1 smoke pass verified the fail-closed tap, scoped-flag tap with
+effect verification, scroll-to swipe accounting, gesture-region scroll, capture-region guards and
+degraded doctor reporting, plus a data-preserving debug APK reinstall; the session was released
+afterwards. The CLI is published to crates.io as `androidforge` v1.1.1 (with its internal
+`androidforge-*` crates), and future releases publish via GitHub Actions trusted publishing.
+See the [v1.1.1 release notes](docs/release-notes/v1.1.1.md).
+
+**Previous release `v1.1.0` evidence (historical).** The 1.1.0 full-workspace gate passed:
 `cargo fmt --all -- --check` clean, strict workspace clippy clean, `cargo test --locked --workspace`
 784 passed / 0 failed across 29 suites, and `cargo deny check advisories bans licenses sources`
 passed (advisories/bans/licenses/sources ok; duplicate and advisory-not-detected warnings only).
@@ -562,6 +610,7 @@ that was not exercised is not claimed as verified.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — crates, data flow, locking, process and report model
 - [desktop/README.md](desktop/README.md) - building and testing the native desktop cockpit
 - [docs/screenshots/v1.0.0/README.md](docs/screenshots/v1.0.0/README.md) - v1.0.0 desktop UI gallery (five captures; Setup/Overview show the environment-validation state)
+- [docs/release-notes/v1.1.1.md](docs/release-notes/v1.1.1.md) - v1.1.1 correctness/safety fix pass, crates.io publication
 - [docs/release-notes/v1.1.0.md](docs/release-notes/v1.1.0.md) - v1.1.0 verification primitives, safety and additive surface
 - [docs/release-notes/v1.0.0.md](docs/release-notes/v1.0.0.md) - v1.0.0 first stable release, breaking changes and validation checklist
 - [docs/release-notes/v0.12.0.md](docs/release-notes/v0.12.0.md) - v0.12.0 release notes
