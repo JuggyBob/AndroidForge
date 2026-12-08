@@ -229,3 +229,165 @@ jobs:
           }
           if ($checked -lt 1) { throw "no published asset digests could be verified" }
           Write-Host "Published asset digests match SHA256SUMS.txt ($checked checked)"
+
+  publish-crates:
+    name: publish-crates (trusted publishing)
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Authenticate androidforge-schemas
+        id: auth-schemas
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-schemas
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-schemas.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-schemas 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge-process
+        id: auth-process
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-process
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-process.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-process 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge-core
+        id: auth-core
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-core
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-core.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-core 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge-adb
+        id: auth-adb
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-adb
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-adb.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-adb 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge-emulator
+        id: auth-emulator
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-emulator
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-emulator.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-emulator 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge-app
+        id: auth-app
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-app
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-app.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-app 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge-ui
+        id: auth-ui
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-ui
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-ui.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-ui 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge-diagnostics
+        id: auth-diagnostics
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-diagnostics
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-diagnostics.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-diagnostics 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge-automation
+        id: auth-automation
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge-automation
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-automation.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge-automation 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
+      - name: Authenticate androidforge
+        id: auth-androidforge
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish androidforge
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-androidforge.outputs.token }}
+        run: |
+          set -eo pipefail
+          ok=0
+          for attempt in $(seq 1 20); do
+            if cargo publish -p androidforge 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
+            if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
+            sleep 30
+          done
+          [ "$ok" = 1 ]
