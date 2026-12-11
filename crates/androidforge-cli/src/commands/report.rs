@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,17 +13,24 @@ use androidforge_core::output::CommandSuccess;
 use androidforge_core::recurrence::{
     RecurrenceFilter, RecurrenceStatus, build_history, filter_history, find_fingerprint_in_project,
 };
+use androidforge_core::redact::{
+    ExportSanitizeStats, HostPathRoot, Redactor, SECRET_SCAN_MAX_BYTES, SECRET_SCAN_MAX_FINDINGS,
+    export_residue_findings, sanitize_export_text, sanitize_export_value,
+};
 use androidforge_core::run::{
     RunContext, RunOptions, RunReport, RunStatus, clear_active_run, get_active_run, list_runs,
     resolve_run_dir, set_active_run,
 };
-use androidforge_core::util::{parse_duration, read_json};
+use androidforge_core::util::{
+    ensure_dir, now_rfc3339, parse_duration, read_json, sha256_hex, short_id, write_atomic,
+};
 use serde::Serialize;
 
 use crate::cli::{
-    ReportCommand, ReportCompareArgs, ReportExplainArgs, ReportFlakyArgs, ReportHistoryArgs,
-    ReportReconcileArgs, ReportRecurrencesArgs, ReportReproArgs, RunCheckpointArgs, RunCommand,
-    RunEndArgs, RunEventsArgs, RunExecArgs, RunResumeArgs, RunStartArgs,
+    ReportBundleArgs, ReportCommand, ReportCompareArgs, ReportExplainArgs, ReportExportArgs,
+    ReportFlakyArgs, ReportHistoryArgs, ReportReconcileArgs, ReportRecurrencesArgs,
+    ReportReproArgs, RunCheckpointArgs, RunCommand, RunEndArgs, RunEventsArgs, RunExecArgs,
+    RunResumeArgs, RunStartArgs,
 };
 use crate::commands::bundle;
 use crate::commands::common::success;
@@ -194,6 +202,1075 @@ async fn report_repro(ctx: &CliContext, args: &ReportReproArgs) -> Result<Comman
         },
     )
     .with_run(report.run_id))
+}
+
+// ---------------------------------------------------------------------------
+// Privacy-safe evidence export (`report export`, also reachable as
+// `report bundle --sanitize`).
+//
+// The export copies selected run artifacts into a staging directory or ZIP,
+// sanitising every text payload through the secret redactor plus host-path
+// and device-serial rewriting. Secret redaction is forced for exports even
+// when the configured redaction switches are off; the manifest records the
+// configured state and where forcing happened. Serial/path sanitisation is
+// always applied (serials only when --keep-serials is absent). The manifest
+// carries only category counts and per-file hashes of the exported bytes,
+// never matched secret, serial or source-path values.
+// ---------------------------------------------------------------------------
+
+const EXPORT_SCHEMA_VERSION: u32 = 1;
+const EXPORT_MANIFEST_NAME: &str = "export-manifest.json";
+const EXPORT_TEXT_LIMIT: u64 = 16 * 1024 * 1024;
+const EXPORT_SCREENSHOT_LIMIT: u64 = 32 * 1024 * 1024;
+const EXPORT_TOTAL_LIMIT: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportManifest {
+    schema_version: u32,
+    tool_version: String,
+    created_at: String,
+    preview: bool,
+    dry_run: bool,
+    output_format: String,
+    output_name: String,
+    run: ExportRunInfo,
+    source: ExportSourceInfo,
+    redaction: ExportRedactionInfo,
+    files: Vec<ExportFileEntry>,
+    excluded: Vec<ExportExcludedEntry>,
+    totals: ExportTotals,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportRunInfo {
+    run_id: String,
+    /// Sanitised original command (serials/paths replaced, never raw).
+    command: String,
+    project: String,
+    status: String,
+    started_at: String,
+    ended_at: Option<String>,
+    exit_code: i32,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportSourceInfo {
+    /// Host paths after placeholder rewriting, e.g. `<PROJECT>`.
+    project_root: String,
+    run_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportRedactionInfo {
+    configured_enabled: bool,
+    secret_redaction: String,
+    keep_serials: bool,
+    counts: BTreeMap<String, usize>,
+    notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportFileEntry {
+    path: String,
+    source: String,
+    category: String,
+    size_bytes: u64,
+    sha256: String,
+    sanitized: bool,
+    redactions: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportExcludedEntry {
+    source: String,
+    category: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportTotals {
+    files_included: usize,
+    files_excluded: usize,
+    bytes_included: u64,
+    redactions_total: usize,
+    scan_truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ExportPayload {
+    path: String,
+    source: String,
+    category: String,
+    bytes: Vec<u8>,
+    sanitized: bool,
+    redactions: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExportRequest {
+    run: String,
+    output: Option<PathBuf>,
+    include_screenshots: bool,
+    include_logs: bool,
+    include_hierarchy: bool,
+    keep_serials: bool,
+    preview: bool,
+    force: bool,
+    force_zip: bool,
+    tags: Vec<String>,
+    since: Option<String>,
+}
+
+struct ExportPlanMeta {
+    configured_enabled: bool,
+    output_name: String,
+    output_format: String,
+    preview: bool,
+    dry_run: bool,
+}
+
+struct ExportPlan {
+    manifest: ExportManifest,
+    payloads: Vec<ExportPayload>,
+}
+
+async fn export_command(ctx: &CliContext, args: &ReportExportArgs) -> Result<CommandSuccess> {
+    execute_export(
+        ctx,
+        &ExportRequest {
+            run: args.run.clone(),
+            output: args.output.clone(),
+            include_screenshots: args.include_screenshots,
+            include_logs: args.include_logs,
+            include_hierarchy: args.include_hierarchy,
+            keep_serials: args.keep_serials,
+            preview: args.preview,
+            force: args.force,
+            force_zip: false,
+            tags: args.tags.clone(),
+            since: args.since.clone(),
+        },
+    )
+}
+
+/// Route `bundle --sanitize` (and its `--export-sanitized` alias) to the
+/// privacy-safe export implementation; plain `bundle` keeps its historic
+/// behaviour untouched. Export-only bundle flags without `--sanitize` are
+/// refused here because `bundle.rs` itself is outside this change.
+async fn bundle_or_export(ctx: &CliContext, args: &ReportBundleArgs) -> Result<CommandSuccess> {
+    let export_only = args.preview
+        || args.force
+        || args.include_logs
+        || args.include_hierarchy
+        || args.keep_serials;
+    if !args.sanitize {
+        if export_only {
+            return Err(ForgeError::invalid_argument(
+                "--preview, --force, --include-logs, --include-hierarchy and --keep-serials on `report bundle` require --sanitize",
+            )
+            .with_suggestion("Use the canonical `report export <run> --output <dir-or-zip>` surface, or pass `report bundle --sanitize`."));
+        }
+        return bundle::bundle_command(ctx, args).await;
+    }
+    if args.markdown {
+        return Err(ForgeError::invalid_argument(
+            "choose --sanitize (privacy-safe export) or --markdown, not both",
+        )
+        .with_suggestion("Use `report bundle --markdown` for a Markdown summary or `report export` for sanitised evidence."));
+    }
+    if args.metadata_only {
+        return Err(ForgeError::invalid_argument(
+            "--sanitize exports evidence artifacts; it cannot combine with --metadata-only",
+        )
+        .with_suggestion("Use plain `report bundle --metadata-only` for a metadata bundle."));
+    }
+    let force_zip = match args
+        .format
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => false,
+        Some("zip") => true,
+        Some(other) => {
+            return Err(ForgeError::invalid_argument(format!(
+                "--sanitize does not support --format {other}; omit --format for a directory or a .zip --output, or use --format zip"
+            )));
+        }
+    };
+    execute_export(
+        ctx,
+        &ExportRequest {
+            run: args.run.clone(),
+            output: args.output.clone(),
+            include_screenshots: args.include_screenshots,
+            include_logs: args.include_logs || args.include_full_logs,
+            include_hierarchy: args.include_hierarchy,
+            keep_serials: args.keep_serials,
+            preview: args.preview,
+            force: args.force,
+            force_zip,
+            tags: args.tags.clone(),
+            since: args.since.clone(),
+        },
+    )
+}
+
+fn execute_export(ctx: &CliContext, req: &ExportRequest) -> Result<CommandSuccess> {
+    let scope = resolve_report_scope(ctx, Some(&req.tags), req.since.as_deref())?;
+    let dir = match req.run.as_str() {
+        "latest" => resolve_latest_run_dir(ctx, false, &scope)?,
+        "latest-failure" => resolve_latest_run_dir(ctx, true, &scope)?,
+        _ => resolve_report_dir(ctx, &req.run)?,
+    };
+    let report: RunReport = read_json(&dir.join("report.json"))?;
+    let run_id = report.run_id.clone();
+    let preview_effective = req.preview || ctx.dry_run;
+
+    let has_zip_suffix = req.output.as_ref().is_some_and(|path| {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    });
+    let output_format = if req.force_zip || has_zip_suffix {
+        "zip"
+    } else {
+        "directory"
+    };
+    let safe_run_id: String = run_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let output = match &req.output {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => ctx.paths.cwd.join(path),
+        None => ctx
+            .paths
+            .artifacts_dir
+            .join("exports")
+            .join(if output_format == "zip" {
+                format!("{safe_run_id}-export.zip")
+            } else {
+                format!("{safe_run_id}-export")
+            }),
+    };
+
+    if path_within(&output, &dir) || (output_format == "directory" && path_within(&dir, &output)) {
+        return Err(ForgeError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "export output {} overlaps the source run directory {}",
+                output.display(),
+                dir.display()
+            ),
+        )
+        .with_context_string("run_id", &run_id)
+        .with_suggestion("Choose an --output outside the run directory so the source evidence is never modified."));
+    }
+    if output_format == "zip" && output.is_dir() {
+        return Err(ForgeError::invalid_argument(format!(
+            "export output {} is an existing directory; choose a .zip file path for a ZIP export",
+            output.display()
+        ))
+        .with_context_string("run_id", &run_id));
+    }
+    // Existing-output refusal applies to writes; previews/dry-runs only plan.
+    if !preview_effective && output.exists() && !(req.force || ctx.yes) {
+        return Err(ForgeError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "export output {} already exists; refusing to overwrite it",
+                output.display()
+            ),
+        )
+        .with_context_string("output", output.to_string_lossy())
+        .with_context_string("run_id", &run_id)
+        .with_suggestion(
+            "Pass --force (or --yes) to replace it, or choose a different --output.",
+        ));
+    }
+
+    let configured_enabled = ctx.redactor().is_enabled();
+    // Privacy-safe export always secret-redacts; when the configured
+    // switches are off this deliberately forces the built-in + configured
+    // patterns and records that fact in the manifest.
+    let redactor = Redactor::new(true, &[], &ctx.config.file.redaction.patterns);
+    let roots = export_path_roots(ctx, &report);
+    let known_serials = known_device_serials(&report);
+    let output_name = output
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            if output_format == "zip" {
+                "export.zip".to_string()
+            } else {
+                "export".to_string()
+            }
+        });
+    let plan = build_export_plan(
+        &dir,
+        &report,
+        req,
+        &redactor,
+        &roots,
+        &known_serials,
+        ExportPlanMeta {
+            configured_enabled,
+            output_name,
+            output_format: output_format.to_string(),
+            preview: req.preview,
+            dry_run: ctx.dry_run,
+        },
+    )?;
+
+    if preview_effective {
+        let manifest = serde_json::to_value(&plan.manifest)?;
+        let mut human = format!(
+            "Export preview for {}: {} file(s), {} bytes, {} excluded, {} redaction(s). No files were written.\nOutput would be: {}\n{}",
+            run_id,
+            plan.manifest.totals.files_included,
+            plan.manifest.totals.bytes_included,
+            plan.manifest.totals.files_excluded,
+            plan.manifest.totals.redactions_total,
+            output.display(),
+            plan.manifest
+                .files
+                .iter()
+                .map(|file| format!(
+                    "  {} ({}, {} bytes, sha256:{})\n",
+                    file.path, file.category, file.size_bytes, file.sha256
+                ))
+                .collect::<String>()
+        );
+        human.push_str(&serde_json::to_string_pretty(&plan.manifest)?);
+        human.push('\n');
+        return Ok(success(
+            "report.export",
+            serde_json::json!({
+                "preview": req.preview,
+                "dry_run": ctx.dry_run,
+                "run_id": run_id,
+                "output": output,
+                "format": output_format,
+                "manifest": manifest,
+            }),
+            human,
+        )
+        .with_run(run_id));
+    }
+
+    let manifest_bytes = {
+        let mut bytes = serde_json::to_vec_pretty(&plan.manifest)?;
+        bytes.push(b'\n');
+        bytes
+    };
+    let verified = if output_format == "zip" {
+        let bytes = build_export_zip(&plan.payloads, &manifest_bytes)?;
+        if !verify_export_zip(&bytes, &plan.manifest)? {
+            return Err(ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                "the generated export ZIP failed checksum verification and was not written",
+            )
+            .with_suggestion(
+                "The source run was not modified; retry once, then inspect the run artifacts.",
+            ));
+        }
+        ensure_dir(output.parent().unwrap_or(Path::new(".")))?;
+        write_atomic(&output, &bytes)?;
+        let written = std::fs::read(&output).map_err(|error| {
+            ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                format!("could not reopen {}: {error}", output.display()),
+            )
+        })?;
+        if !verify_export_zip(&written, &plan.manifest)? {
+            return Err(ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                "the written export ZIP did not pass checksum verification",
+            ));
+        }
+        true
+    } else {
+        write_export_directory(&output, &plan.payloads, &manifest_bytes)?;
+        true
+    };
+
+    Ok(success(
+        "report.export",
+        serde_json::json!({
+            "preview": false,
+            "dry_run": false,
+            "run_id": run_id,
+            "output": output,
+            "format": output_format,
+            "verified": verified,
+            "manifest": serde_json::to_value(&plan.manifest)?,
+        }),
+        format!(
+            "Exported privacy-safe evidence for {} to {}\n{} file(s), {} bytes, {} redaction(s), {} excluded.\n",
+            run_id,
+            output.display(),
+            plan.manifest.totals.files_included,
+            plan.manifest.totals.bytes_included,
+            plan.manifest.totals.redactions_total,
+            plan.manifest.totals.files_excluded
+        ),
+    )
+    .with_run(run_id))
+}
+
+fn path_within(path: &Path, parent: &Path) -> bool {
+    path == parent || path.starts_with(parent)
+}
+
+fn export_path_roots(ctx: &CliContext, report: &RunReport) -> Vec<HostPathRoot> {
+    let mut roots: Vec<HostPathRoot> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut push = |category: &'static str, placeholder: &'static str, path: &Path| {
+        let text = path.to_string_lossy().into_owned();
+        let key = format!("{category}:{}", text.to_ascii_lowercase());
+        if seen.insert(key) {
+            roots.push(HostPathRoot::new(category, placeholder, text));
+        }
+    };
+    push("project", "<PROJECT>", Path::new(&report.project_root));
+    push("project", "<PROJECT>", &ctx.paths.project_root);
+    push("project", "<PROJECT>", &ctx.paths.cwd);
+    push("temp", "<TEMP>", &std::env::temp_dir());
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(value) = std::env::var(var)
+            && !value.trim().is_empty()
+        {
+            push("home", "<HOME>", Path::new(&value));
+        }
+    }
+    roots
+}
+
+fn known_device_serials(report: &RunReport) -> Vec<String> {
+    let mut serials = Vec::new();
+    if let Some(serial) = &report.device_serial
+        && !serial.trim().is_empty()
+    {
+        serials.push(serial.clone());
+    }
+    if let Some(device) = &report.device
+        && !device.serial.trim().is_empty()
+        && !serials.contains(&device.serial)
+    {
+        serials.push(device.serial.clone());
+    }
+    serials
+}
+
+fn classify_export_file(rel: &str, kind: Option<&str>) -> &'static str {
+    let lower = rel.to_ascii_lowercase();
+    let kind = kind.unwrap_or("").to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or("");
+    if !lower.contains('/')
+        && matches!(
+            name,
+            "report.json" | "manifest.json" | "metadata.json" | "events.ndjson"
+        )
+    {
+        return "core";
+    }
+    let ext = if name.contains('.') {
+        name.rsplit('.').next().unwrap_or("")
+    } else {
+        ""
+    };
+    if kind.contains("screenshot") || matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        return "screenshot";
+    }
+    if kind.contains("record") || matches!(ext, "mp4" | "webm" | "mov") {
+        return "recording";
+    }
+    if kind.contains("hierarchy")
+        || (ext == "xml" && (name.contains("hierarchy") || lower.contains("hierarchy")))
+    {
+        return "hierarchy";
+    }
+    if kind == "log"
+        || kind.contains("logcat")
+        || kind.contains("crash")
+        || ext == "log"
+        || name.contains("logcat")
+        || name.contains("crash_buffer")
+    {
+        return "log";
+    }
+    if matches!(
+        ext,
+        "txt"
+            | "json"
+            | "ndjson"
+            | "xml"
+            | "md"
+            | "csv"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "html"
+            | "htm"
+            | "properties"
+    ) || matches!(kind.as_str(), "text" | "stdout" | "stderr" | "output")
+    {
+        return "text";
+    }
+    "binary"
+}
+
+fn normalize_run_rel(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    normalized.trim_start_matches("./").to_string()
+}
+
+fn reference_escapes(normalized: &str) -> bool {
+    normalized.starts_with('/')
+        || normalized.split('/').any(|part| part == "..")
+        || normalized.as_bytes().get(1) == Some(&b':')
+}
+
+fn collect_run_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+    excluded: &mut Vec<ExportExcludedEntry>,
+) -> Result<()> {
+    if depth > 8 {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(dir).map_err(|error| {
+        ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!("could not read run directory {}: {error}", dir.display()),
+        )
+    })?;
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(rel_path) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = normalize_run_rel(&rel_path.to_string_lossy());
+        if file_type.is_symlink() {
+            excluded.push(ExportExcludedEntry {
+                source: rel,
+                category: "binary".to_string(),
+                reason: "symlinks are not followed in exports".to_string(),
+            });
+        } else if file_type.is_dir() {
+            collect_run_files(root, &path, depth + 1, out, excluded)?;
+        } else if file_type.is_file() {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_export_plan(
+    run_dir: &Path,
+    report: &RunReport,
+    req: &ExportRequest,
+    redactor: &Redactor,
+    roots: &[HostPathRoot],
+    known_serials: &[String],
+    meta: ExportPlanMeta,
+) -> Result<ExportPlan> {
+    // Kind hints from recorded references (top-level and per-step artifacts).
+    let mut refs: BTreeMap<String, String> = BTreeMap::new();
+    for artifact in report
+        .artifacts
+        .iter()
+        .chain(report.steps.iter().flat_map(|step| step.artifacts.iter()))
+    {
+        refs.entry(normalize_run_rel(&artifact.path))
+            .or_insert_with(|| artifact.kind.clone());
+    }
+
+    let mut excluded: Vec<ExportExcludedEntry> = Vec::new();
+    let mut escaped: BTreeSet<String> = BTreeSet::new();
+    for (rel, kind) in &refs {
+        if reference_escapes(rel) {
+            escaped.insert(rel.clone());
+            excluded.push(ExportExcludedEntry {
+                source: rel.clone(),
+                category: classify_export_file(rel, Some(kind)).to_string(),
+                reason: "artifact path escapes the run directory".to_string(),
+            });
+        }
+    }
+
+    let mut walked: Vec<(String, PathBuf)> = Vec::new();
+    collect_run_files(run_dir, run_dir, 0, &mut walked, &mut excluded)?;
+    walked.retain(|(rel, _)| !escaped.contains(rel));
+    walked.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut payloads: Vec<ExportPayload> = Vec::new();
+    let mut total_stats = ExportSanitizeStats::default();
+    let mut scan_truncated = false;
+    let mut residue_kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut residue_files: BTreeSet<String> = BTreeSet::new();
+    let mut running_bytes: u64 = 0;
+    let mut seen_payload_paths: BTreeSet<String> = BTreeSet::new();
+
+    for (rel, source_path) in &walked {
+        let kind_hint = refs.get(rel).cloned();
+        let mut category = classify_export_file(rel, kind_hint.as_deref());
+        if matches!(category, "text" | "core" | "binary")
+            && let Ok(mut header_file) = std::fs::File::open(source_path)
+        {
+            use std::io::Read as _;
+            let mut head = [0u8; 12];
+            if let Ok(read) = header_file.read(&mut head) {
+                let _ = read;
+                let is_png = head.starts_with(&[0x89, b'P', b'N', b'G']);
+                let is_jpeg = head.starts_with(&[0xFF, 0xD8, 0xFF]);
+                let is_gif = head.starts_with(b"GIF8");
+                let is_webp = head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP";
+                if is_png || is_jpeg || is_gif || is_webp {
+                    category = "screenshot";
+                }
+            }
+        }
+        let size_bytes = std::fs::metadata(source_path).map(|m| m.len()).unwrap_or(0);
+
+        let excluded_reason: Option<String> = match category {
+            "screenshot" if !req.include_screenshots => {
+                Some("screenshots are opt-in; pass --include-screenshots".to_string())
+            }
+            "recording" => {
+                Some("screen recordings are not included in privacy-safe exports".to_string())
+            }
+            "log" if !req.include_logs => Some("logs are opt-in; pass --include-logs".to_string()),
+            "hierarchy" if !req.include_hierarchy => {
+                Some("UI hierarchy is opt-in; pass --include-hierarchy".to_string())
+            }
+            "binary" => Some("binary artifacts are not included in this text export".to_string()),
+            _ => None,
+        };
+        if let Some(reason) = excluded_reason {
+            excluded.push(ExportExcludedEntry {
+                source: rel.clone(),
+                category: category.to_string(),
+                reason,
+            });
+            continue;
+        }
+
+        let limit = if category == "screenshot" {
+            EXPORT_SCREENSHOT_LIMIT
+        } else {
+            EXPORT_TEXT_LIMIT
+        };
+        if size_bytes > limit {
+            excluded.push(ExportExcludedEntry {
+                source: rel.clone(),
+                category: category.to_string(),
+                reason: format!("artifact exceeds the {limit} byte export limit"),
+            });
+            continue;
+        }
+
+        let Ok(bytes) = std::fs::read(source_path) else {
+            excluded.push(ExportExcludedEntry {
+                source: rel.clone(),
+                category: category.to_string(),
+                reason: "artifact could not be read".to_string(),
+            });
+            continue;
+        };
+
+        let (out_bytes, sanitized, stats) = if category == "screenshot" {
+            // Binary media is copied verbatim (checksum only), matching the
+            // bundle behaviour disclosed in the manifest notes.
+            (bytes, false, ExportSanitizeStats::default())
+        } else {
+            let Ok(text) = String::from_utf8(bytes) else {
+                excluded.push(ExportExcludedEntry {
+                    source: rel.clone(),
+                    category: category.to_string(),
+                    reason: "text artifact is not valid UTF-8 and was not included".to_string(),
+                });
+                continue;
+            };
+            let is_json = rel
+                .rsplit('.')
+                .next()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            let (out_text, stats) = if is_json {
+                match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(mut value) => {
+                        let stats = sanitize_export_value(
+                            &mut value,
+                            redactor,
+                            roots,
+                            known_serials,
+                            req.keep_serials,
+                        );
+                        let mut rendered =
+                            serde_json::to_string_pretty(&value).map_err(ForgeError::from)?;
+                        rendered.push('\n');
+                        (rendered, stats)
+                    }
+                    Err(_) => {
+                        let sanitized = sanitize_export_text(
+                            &text,
+                            redactor,
+                            roots,
+                            known_serials,
+                            req.keep_serials,
+                        );
+                        (sanitized.text, sanitized.stats)
+                    }
+                }
+            } else {
+                let sanitized =
+                    sanitize_export_text(&text, redactor, roots, known_serials, req.keep_serials);
+                (sanitized.text, sanitized.stats)
+            };
+            if out_text.len() > SECRET_SCAN_MAX_BYTES {
+                scan_truncated = true;
+            }
+            let findings = export_residue_findings(&out_text, redactor);
+            if findings.len() >= SECRET_SCAN_MAX_FINDINGS {
+                scan_truncated = true;
+            }
+            for finding in &findings {
+                *residue_kinds
+                    .entry(finding.label().to_string())
+                    .or_insert(0) += 1;
+                residue_files.insert(rel.clone());
+            }
+            (out_text.into_bytes(), true, stats)
+        };
+
+        if running_bytes + out_bytes.len() as u64 > EXPORT_TOTAL_LIMIT {
+            excluded.push(ExportExcludedEntry {
+                source: rel.clone(),
+                category: category.to_string(),
+                reason: format!(
+                    "export total size limit of {EXPORT_TOTAL_LIMIT} bytes would be exceeded"
+                ),
+            });
+            continue;
+        }
+        running_bytes += out_bytes.len() as u64;
+        total_stats.merge(stats.clone());
+
+        // The run's own files cannot collide with the manifest at the
+        // export root except for a file literally named export-manifest.json.
+        let payload_path = if rel == EXPORT_MANIFEST_NAME {
+            format!("run/{rel}")
+        } else {
+            rel.clone()
+        };
+        if !seen_payload_paths.insert(payload_path.clone()) {
+            excluded.push(ExportExcludedEntry {
+                source: rel.clone(),
+                category: category.to_string(),
+                reason: format!(
+                    "payload path {payload_path} collides with an earlier file; duplicate excluded"
+                ),
+            });
+            continue;
+        }
+        payloads.push(ExportPayload {
+            path: payload_path,
+            source: rel.clone(),
+            category: category.to_string(),
+            bytes: out_bytes,
+            sanitized,
+            redactions: stats.counts.clone(),
+        });
+    }
+
+    if !residue_kinds.is_empty() {
+        let findings_total: usize = residue_kinds.values().sum();
+        return Err(ForgeError::new(
+            ErrorCode::UnsupportedOperation,
+            format!(
+                "refusing to write export: {findings_total} suspected secret(s) remain after sanitisation"
+            ),
+        )
+        .with_context("findings_total", serde_json::json!(findings_total))
+        .with_context("kinds", serde_json::to_value(&residue_kinds)?)
+        .with_context(
+            "files_affected",
+            serde_json::to_value(residue_files.iter().collect::<Vec<_>>())?,
+        )
+        .with_context_string("run_id", report.run_id.clone())
+        .with_suggestion(
+            "Redact the source artifacts or add a [redaction].patterns entry, then rebuild the export.",
+        ));
+    }
+
+    if scan_truncated {
+        return Err(ForgeError::new(ErrorCode::UnsupportedOperation, "refusing to write export: secret residue scan was truncated for at least one artifact")
+            .with_context_string("run_id", report.run_id.clone())
+            .with_suggestion("Split large logs or reduce include-logs scope, then rebuild. A truncated scan must not pass as clean."));
+    }
+
+    // Sanitise the manifest's own run/source strings and count those
+    // rewrites (serials/paths in the recorded command) in the totals.
+    let mut field_stats = ExportSanitizeStats::default();
+    let mut sanitized_field = |value: &str| {
+        let out = sanitize_export_text(value, redactor, roots, known_serials, req.keep_serials);
+        field_stats.merge(out.stats);
+        out.text
+    };
+    let run_command = sanitized_field(&report.command);
+    let project_name = sanitized_field(&report.project);
+    let source_project_root = sanitized_field(&report.project_root);
+    let source_run_dir = sanitized_field(&run_dir.to_string_lossy());
+    let sanitized_run_id = sanitized_field(&report.run_id);
+    total_stats.merge(field_stats);
+
+    let mut notes: Vec<String> = Vec::new();
+    if !meta.configured_enabled {
+        notes.push(
+            "Configured redaction was disabled; export forced secret redaction and always applies host-path rewriting (and device-serial redaction unless --keep-serials)."
+                .to_string(),
+        );
+    }
+    if req.keep_serials {
+        notes.push("Device serials were kept (--keep-serials).".to_string());
+    }
+    if payloads
+        .iter()
+        .any(|payload| payload.category == "screenshot")
+    {
+        notes.push(
+            "Screenshot artifacts are binary and are copied verbatim; pixel content is not text-sanitised."
+                .to_string(),
+        );
+    }
+    if scan_truncated {
+        notes.push(
+            "Secret residue scan was truncated for at least one oversized text artifact."
+                .to_string(),
+        );
+    }
+
+    let files: Vec<ExportFileEntry> = payloads
+        .iter()
+        .map(|payload| ExportFileEntry {
+            path: payload.path.clone(),
+            source: payload.source.clone(),
+            category: payload.category.clone(),
+            size_bytes: payload.bytes.len() as u64,
+            sha256: sha256_hex(&payload.bytes),
+            sanitized: payload.sanitized,
+            redactions: payload.redactions.clone(),
+        })
+        .collect();
+    let bytes_included: u64 = files.iter().map(|file| file.size_bytes).sum();
+    excluded.sort_by(|left, right| left.source.cmp(&right.source));
+
+    let manifest = ExportManifest {
+        schema_version: EXPORT_SCHEMA_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        created_at: now_rfc3339(),
+        preview: meta.preview,
+        dry_run: meta.dry_run,
+        output_format: meta.output_format,
+        output_name: meta.output_name,
+        run: ExportRunInfo {
+            run_id: sanitized_run_id,
+            command: run_command,
+            project: project_name,
+            status: report.status.as_str().to_string(),
+            started_at: report.started_at.clone(),
+            ended_at: report.ended_at.clone(),
+            exit_code: report.exit_code,
+            duration_ms: report.duration_ms,
+        },
+        source: ExportSourceInfo {
+            project_root: source_project_root,
+            run_dir: source_run_dir,
+        },
+        redaction: ExportRedactionInfo {
+            configured_enabled: meta.configured_enabled,
+            secret_redaction: if meta.configured_enabled {
+                "configured".to_string()
+            } else {
+                "forced_for_export".to_string()
+            },
+            keep_serials: req.keep_serials,
+            counts: total_stats.counts.clone(),
+            notes,
+        },
+        files,
+        excluded: excluded.clone(),
+        totals: ExportTotals {
+            files_included: payloads.len(),
+            files_excluded: excluded.len(),
+            bytes_included,
+            redactions_total: total_stats.total(),
+            scan_truncated,
+        },
+    };
+
+    Ok(ExportPlan { manifest, payloads })
+}
+
+fn write_export_directory(
+    output: &Path,
+    payloads: &[ExportPayload],
+    manifest_bytes: &[u8],
+) -> Result<()> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    ensure_dir(parent)?;
+    let name = output
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "export".to_string());
+    let staging = parent.join(format!(".{name}.export-tmp-{}", short_id()));
+    ensure_dir(&staging)?;
+
+    let staged = || -> Result<()> {
+        for payload in payloads {
+            let dest = staging.join(&payload.path);
+            if let Some(dest_parent) = dest.parent() {
+                ensure_dir(dest_parent)?;
+            }
+            write_atomic(&dest, &payload.bytes)?;
+        }
+        write_atomic(&staging.join(EXPORT_MANIFEST_NAME), manifest_bytes)?;
+        Ok(())
+    };
+    if let Err(error) = staged() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    if !output.exists() {
+        std::fs::rename(&staging, output).map_err(|error| {
+            let _ = std::fs::remove_dir_all(&staging);
+            ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                format!(
+                    "could not move staged export into place at {}: {error}",
+                    output.display()
+                ),
+            )
+        })?;
+        return Ok(());
+    }
+
+    // Replace: park the old output, move the staged tree in, then drop the
+    // old tree. Any failure before the swap leaves the old output intact.
+    let backup = parent.join(format!(".{name}.export-old-{}", short_id()));
+    if let Err(error) = std::fs::rename(output, &backup) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!(
+                "could not set aside existing export {}: {error}",
+                output.display()
+            ),
+        ));
+    }
+    if let Err(error) = std::fs::rename(&staging, output) {
+        let _ = std::fs::rename(&backup, output);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!(
+                "could not move staged export into place at {}: {error}",
+                output.display()
+            ),
+        ));
+    }
+    if backup.is_dir() {
+        let _ = std::fs::remove_dir_all(&backup);
+    } else {
+        let _ = std::fs::remove_file(&backup);
+    }
+    Ok(())
+}
+
+fn build_export_zip(payloads: &[ExportPayload], manifest_bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for payload in payloads {
+        writer
+            .start_file(&payload.path, options)
+            .map_err(zip_export_error)?;
+        writer.write_all(&payload.bytes).map_err(|error| {
+            ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                format!(
+                    "could not write {} into the export ZIP: {error}",
+                    payload.path
+                ),
+            )
+        })?;
+    }
+    writer
+        .start_file(EXPORT_MANIFEST_NAME, options)
+        .map_err(zip_export_error)?;
+    writer.write_all(manifest_bytes).map_err(|error| {
+        ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!("could not write the export manifest into the ZIP: {error}"),
+        )
+    })?;
+    Ok(writer.finish().map_err(zip_export_error)?.into_inner())
+}
+
+fn zip_export_error(error: zip::result::ZipError) -> ForgeError {
+    ForgeError::new(
+        ErrorCode::ArtifactWriteFailed,
+        format!("could not build the export ZIP: {error}"),
+    )
+}
+
+fn verify_export_zip(bytes: &[u8], manifest: &ExportManifest) -> Result<bool> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_export_error)?;
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(zip_export_error)?;
+        let name = entry.name().map_err(zip_export_error)?.into_owned();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|error| {
+            ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                format!("could not read ZIP entry {name}: {error}"),
+            )
+        })?;
+        if found.insert(name.clone(), sha256_hex(&data)).is_some() {
+            return Ok(false);
+        }
+    }
+    if archive.len() != manifest.files.len() + 1 {
+        return Ok(false);
+    }
+    if !found.contains_key(EXPORT_MANIFEST_NAME) {
+        return Ok(false);
+    }
+    Ok(manifest
+        .files
+        .iter()
+        .all(|file| found.get(&file.path) == Some(&file.sha256)))
 }
 
 fn quote_powershell(value: &str) -> String {
@@ -778,7 +1855,8 @@ pub async fn report(ctx: &CliContext, command: &ReportCommand) -> Result<Command
         ReportCommand::Explain(args) => explain(ctx, args).await,
         ReportCommand::History(args) => report_history(ctx, args).await,
         ReportCommand::Recurrences(args) => report_recurrences(ctx, args).await,
-        ReportCommand::Bundle(args) => bundle::bundle_command(ctx, args).await,
+        ReportCommand::Bundle(args) => bundle_or_export(ctx, args).await,
+        ReportCommand::Export(args) => export_command(ctx, args).await,
         ReportCommand::Repro(args) => report_repro(ctx, args).await,
         ReportCommand::Import { command } => match command {
             crate::cli::ReportImportCommand::Junit { paths } => {
@@ -1545,7 +2623,29 @@ async fn prune(ctx: &CliContext, args: &crate::cli::ReportPruneArgs) -> Result<C
         let candidate = ctx.paths.artifacts_dir.join(&run.path);
         match std::fs::canonicalize(&candidate) {
             Ok(canonical) if canonical.starts_with(&base) => {
-                validated.push((run.run_id.clone(), canonical));
+                fn contains_symlink(dir: &Path, depth: usize) -> bool {
+                    if depth > 8 {
+                        return false;
+                    }
+                    let Ok(entries) = std::fs::read_dir(dir) else {
+                        return false;
+                    };
+                    for entry in entries.flatten() {
+                        let Ok(ft) = entry.file_type() else { continue };
+                        if ft.is_symlink() {
+                            return true;
+                        }
+                        if ft.is_dir() && contains_symlink(&entry.path(), depth + 1) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                if contains_symlink(&canonical, 0) {
+                    unsafe_paths.push(run.run_id.clone());
+                } else {
+                    validated.push((run.run_id.clone(), canonical));
+                }
             }
             Ok(_) => unsafe_paths.push(run.run_id.clone()),
             Err(_) => missing_paths.push(run.run_id.clone()),
@@ -2498,6 +3598,318 @@ mod tests {
                 artifacts: Vec::new(),
             });
             parse_all(&report);
+        }
+    }
+
+    fn write_export_run(ctx: &CliContext, run_id: &str) -> PathBuf {
+        let dir = ctx.paths.artifacts_dir.join("runs").join(run_id);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::create_dir_all(dir.join("hierarchy")).unwrap();
+        let project_root = ctx.paths.project_root.to_string_lossy().into_owned();
+        let mut report = RunReport::new(
+            run_id,
+            "ui tap --serial emulator-5554",
+            "Example",
+            &project_root,
+        );
+        report.status = RunStatus::Passed;
+        report.device_serial = Some("emulator-5554".to_string());
+        report.artifacts = vec![
+            androidforge_core::model::ArtifactRef::new("screenshot", "shot.png"),
+            androidforge_core::model::ArtifactRef::new("logcat", "logs/logcat.txt"),
+            androidforge_core::model::ArtifactRef::new("hierarchy", "hierarchy/window.xml"),
+            androidforge_core::model::ArtifactRef::new("text", "notes.txt"),
+        ];
+        std::fs::write(
+            dir.join("report.json"),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("manifest.json"), b"{}\n").unwrap();
+        std::fs::write(
+            dir.join("events.ndjson"),
+            format!(
+                "{{\"cwd\":\"{}\",\"device\":\"emulator-5554\",\"token\":\"export-secret-12345\"}}\n",
+                project_root.replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("shot.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        std::fs::write(
+            dir.join("logs/logcat.txt"),
+            format!("cwd={project_root} device=emulator-5554 token=export-secret-12345\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("hierarchy/window.xml"),
+            "<node password=\"false\" serial=\"emulator-5554\" />\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("notes.txt"),
+            format!("home token=export-secret-12345 in {project_root}\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn export_request(run: &str, output: PathBuf) -> ExportRequest {
+        ExportRequest {
+            run: run.to_string(),
+            output: Some(output),
+            ..ExportRequest::default()
+        }
+    }
+
+    #[test]
+    fn export_directory_sanitizes_hashes_and_leaves_source_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        let ctx = test_context(project);
+        let run_dir = write_export_run(&ctx, "export-run-1");
+        let output = project.join("out-export");
+        let mut req = export_request("export-run-1", output.clone());
+        req.include_logs = true;
+        req.include_hierarchy = true;
+
+        let result = execute_export(&ctx, &req).unwrap();
+        assert_eq!(result.command, "report.export");
+        assert_eq!(result.result["format"], "directory");
+
+        let exported_report = std::fs::read_to_string(output.join("report.json")).unwrap();
+        assert!(
+            !exported_report.contains("emulator-5554"),
+            "{exported_report}"
+        );
+        assert!(exported_report.contains("<DEVICE>"), "{exported_report}");
+        assert!(exported_report.contains("<PROJECT>"), "{exported_report}");
+        let project_root = ctx.paths.project_root.to_string_lossy().into_owned();
+        assert!(
+            !exported_report.contains(project_root.as_str()),
+            "{exported_report}"
+        );
+
+        let notes = std::fs::read_to_string(output.join("notes.txt")).unwrap();
+        assert!(!notes.contains("export-secret-12345"), "{notes}");
+        assert!(notes.contains("[REDACTED]"), "{notes}");
+        let logcat = std::fs::read_to_string(output.join("logs/logcat.txt")).unwrap();
+        assert!(!logcat.contains("emulator-5554"), "{logcat}");
+        assert!(!logcat.contains("export-secret-12345"), "{logcat}");
+        let hierarchy = std::fs::read_to_string(output.join("hierarchy/window.xml")).unwrap();
+        assert!(hierarchy.contains("password=\"false\""), "{hierarchy}");
+        assert!(!hierarchy.contains("emulator-5554"), "{hierarchy}");
+        let events = std::fs::read_to_string(output.join("events.ndjson")).unwrap();
+        assert!(!events.contains("export-secret-12345"), "{events}");
+        assert!(!events.contains("emulator-5554"), "{events}");
+
+        let manifest_text = std::fs::read_to_string(output.join("export-manifest.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
+        assert_eq!(manifest["schema_version"], 1);
+        assert_eq!(manifest["run"]["run_id"], "export-run-1");
+        assert_eq!(manifest["run"]["status"], "passed");
+        assert!(
+            manifest["run"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("<DEVICE>")
+        );
+        assert_eq!(manifest["source"]["project_root"], "<PROJECT>");
+        assert!(
+            manifest_text.contains("\"secret:key_value\""),
+            "{manifest_text}"
+        );
+        assert!(
+            manifest_text.contains("\"device_serial\""),
+            "{manifest_text}"
+        );
+        assert!(
+            !manifest_text.contains("export-secret-12345"),
+            "{manifest_text}"
+        );
+        assert!(!manifest_text.contains("emulator-5554"), "{manifest_text}");
+        assert!(
+            !manifest_text.contains(project_root.as_str()),
+            "{manifest_text}"
+        );
+        // Screenshots are opt-in and therefore excluded by default.
+        assert!(!output.join("shot.png").exists());
+        assert!(manifest_text.contains("shot.png"), "{manifest_text}");
+        assert!(
+            manifest_text.contains("screenshots are opt-in"),
+            "{manifest_text}"
+        );
+
+        let notes_entry = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["source"] == "notes.txt")
+            .expect("notes.txt entry");
+        assert_eq!(
+            notes_entry["sha256"],
+            sha256_hex(&std::fs::read(output.join("notes.txt")).unwrap())
+        );
+        assert_eq!(notes_entry["sanitized"], true);
+
+        // The stored run is evidence: exporting never modifies it.
+        let original_notes = std::fs::read_to_string(run_dir.join("notes.txt")).unwrap();
+        assert!(original_notes.contains("export-secret-12345"));
+    }
+
+    #[test]
+    fn export_preview_and_dry_run_have_no_side_effects() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        let mut ctx = test_context(project);
+        write_export_run(&ctx, "export-preview-run");
+        let output = project.join("preview-out");
+
+        let mut req = export_request("export-preview-run", output.clone());
+        req.preview = true;
+        req.include_logs = true;
+        let result = execute_export(&ctx, &req).unwrap();
+        assert_eq!(result.result["preview"], true);
+        assert_eq!(
+            result.result["manifest"]["run"]["run_id"],
+            "export-preview-run"
+        );
+        assert!(!output.exists(), "preview must not write output");
+        assert!(result.result["manifest"]["files"].as_array().unwrap().len() >= 3);
+
+        ctx.dry_run = true;
+        let plain = export_request("export-preview-run", output.clone());
+        let dry = execute_export(&ctx, &plain).unwrap();
+        assert_eq!(dry.result["dry_run"], true);
+        assert!(!output.exists(), "dry-run must not write output");
+    }
+
+    #[test]
+    fn export_refuses_overwrite_without_force() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        let ctx = test_context(project);
+        write_export_run(&ctx, "export-overwrite-run");
+        let output = project.join("existing-export");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("keep.txt"), b"keep me").unwrap();
+
+        let req = export_request("export-overwrite-run", output.clone());
+        let error = execute_export(&ctx, &req).unwrap_err();
+        assert_eq!(error.body().code, ErrorCode::InvalidArgument);
+        assert_eq!(
+            std::fs::read_to_string(output.join("keep.txt")).unwrap(),
+            "keep me"
+        );
+        assert!(!output.join("export-manifest.json").exists());
+
+        let mut forced = req.clone();
+        forced.force = true;
+        execute_export(&ctx, &forced).unwrap();
+        assert!(!output.join("keep.txt").exists());
+        assert!(output.join("export-manifest.json").is_file());
+    }
+
+    #[test]
+    fn export_zip_contains_sanitized_files_and_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        let ctx = test_context(project);
+        write_export_run(&ctx, "export-zip-run");
+        let output = project.join("evidence.zip");
+        let mut req = export_request("export-zip-run", output.clone());
+        req.include_screenshots = true;
+
+        let result = execute_export(&ctx, &req).unwrap();
+        assert_eq!(result.result["format"], "zip");
+        assert_eq!(result.result["verified"], true);
+
+        // A second write without --force refuses.
+        assert!(execute_export(&ctx, &req).is_err());
+
+        let bytes = std::fs::read(&output).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut names = Vec::new();
+        let mut manifest: Option<serde_json::Value> = None;
+        let mut notes_text = String::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).unwrap();
+            if name == "export-manifest.json" {
+                manifest = Some(serde_json::from_slice(&content).unwrap());
+            }
+            if name == "notes.txt" {
+                notes_text = String::from_utf8(content).unwrap();
+            }
+            names.push(name);
+        }
+        assert!(names.iter().any(|name| name == "report.json"), "{names:?}");
+        assert!(names.iter().any(|name| name == "shot.png"), "{names:?}");
+        assert!(!notes_text.contains("export-secret-12345"), "{notes_text}");
+        let manifest = manifest.expect("manifest entry");
+        let notes_entry = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["source"] == "notes.txt")
+            .unwrap();
+        assert_eq!(notes_entry["sha256"], sha256_hex(notes_text.as_bytes()));
+    }
+
+    #[test]
+    fn export_cli_surface_parses_export_and_bundle_sanitize() {
+        let cli = crate::cli::Cli::try_parse_from([
+            "androidforge",
+            "report",
+            "export",
+            "run-1",
+            "--output",
+            "out.zip",
+            "--include-screenshots",
+            "--include-logs",
+            "--include-hierarchy",
+            "--keep-serials",
+            "--preview",
+            "--force",
+        ])
+        .expect("export parses");
+        match &cli.command {
+            crate::cli::Command::Report { command } => match command {
+                ReportCommand::Export(args) => {
+                    assert_eq!(args.run, "run-1");
+                    assert!(args.include_screenshots);
+                    assert!(args.include_logs);
+                    assert!(args.include_hierarchy);
+                    assert!(args.keep_serials);
+                    assert!(args.preview);
+                    assert!(args.force);
+                }
+                other => panic!("expected export, got {other:?}"),
+            },
+            other => panic!("expected report, got {other:?}"),
+        }
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "androidforge",
+            "report",
+            "bundle",
+            "run-1",
+            "--sanitize",
+            "--output",
+            "out.zip",
+            "--force",
+        ])
+        .expect("bundle --sanitize parses");
+        match &cli.command {
+            crate::cli::Command::Report { command } => match command {
+                ReportCommand::Bundle(args) => {
+                    assert!(args.sanitize);
+                    assert!(args.force);
+                }
+                other => panic!("expected bundle, got {other:?}"),
+            },
+            other => panic!("expected report, got {other:?}"),
         }
     }
 }

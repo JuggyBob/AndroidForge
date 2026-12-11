@@ -38,7 +38,20 @@ pub async fn session(ctx: &CliContext, command: &SessionCommand) -> Result<Comma
             owner,
         } => list(ctx, *active, *mine, owner.as_deref()),
         SessionCommand::Inspect => inspect(ctx, false).await,
-        SessionCommand::Status => inspect(ctx, true).await,
+        SessionCommand::Status(args) => {
+            if !args.watch
+                && (args.interval.is_some()
+                    || args.timeout.is_some()
+                    || args.auto_restart
+                    || args.max_restarts.is_some()
+                    || args.force)
+            {
+                return Err(ForgeError::invalid_argument(
+                    "--interval/--timeout/--auto-restart/--max-restarts/--force require --watch",
+                ));
+            }
+            inspect(ctx, true).await
+        }
         SessionCommand::Release(args) => release(ctx, args, false).await,
         SessionCommand::Stop(args) => stop(ctx, args).await,
         SessionCommand::Use { session_id } => {

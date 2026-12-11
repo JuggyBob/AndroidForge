@@ -10,7 +10,10 @@ use androidforge_core::util::{
     ensure_dir, now_rfc3339, read_json, sha256_hex, short_id, slugify, write_atomic,
     write_json_atomic,
 };
-use androidforge_process::{DetachedSpec, kill_tree, process_exists, shell_quote, spawn_detached};
+use androidforge_process::{
+    DetachedSpec, kill_tree_verified, process_exists, process_image_name, shell_quote,
+    spawn_detached,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
@@ -504,15 +507,14 @@ impl Recorder {
                     .to_string(),
             );
         }
-        if !signalled {
-            kill_tree(state.local_pid);
+        if !signalled && !kill_tree_verified(state.local_pid, &["adb"]) {
+            notes.push(format!("local PID {} was not positively identified as adb (image: {}); skipped kill to avoid PID-reuse harm", state.local_pid, process_image_name(state.local_pid).unwrap_or_else(|| "unknown".to_string())));
         }
         let started = Instant::now();
         while process_exists(state.local_pid) && started.elapsed() < Duration::from_secs(12) {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        if process_exists(state.local_pid) {
-            kill_tree(state.local_pid);
+        if process_exists(state.local_pid) && kill_tree_verified(state.local_pid, &["adb"]) {
             notes.push("local adb screenrecord process had to be terminated".to_string());
         }
         let local_path = run.dir.join(&state.local_relative_path);
@@ -520,6 +522,55 @@ impl Recorder {
             ensure_dir(parent)?;
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
+        if !signalled {
+            // Remote may still be recording (time-limit path): wait until remote size is stable before pulling/deleting.
+            let mut last_size: Option<u64> = None;
+            let mut stable_polls = 0u32;
+            let wait_started = Instant::now();
+            loop {
+                let current = self
+                    .adb
+                    .shell_args(
+                        &state.serial,
+                        &[
+                            "stat".to_string(),
+                            "-c".to_string(),
+                            "%s".to_string(),
+                            state.remote_path.clone(),
+                        ],
+                        Some(Duration::from_secs(8)),
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|o| o.stdout_text().trim().parse::<u64>().ok());
+                match (current, last_size) {
+                    (Some(size), Some(prev)) if size == prev => {
+                        stable_polls += 1;
+                        if stable_polls >= 2 {
+                            break;
+                        }
+                    }
+                    (Some(size), _) => {
+                        last_size = Some(size);
+                        stable_polls = 0;
+                    }
+                    _ => {
+                        stable_polls += 1;
+                        if stable_polls >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if wait_started.elapsed() > Duration::from_secs(20) {
+                    return Err(ForgeError::new(ErrorCode::DeviceBusy, "remote recording is still growing; refusing to pull a partial file")
+                        .with_context_string("remote_path", state.remote_path.clone())
+                        .with_suggestion("Wait for the device time limit to end the recording, then run stop again. Remote file and state are preserved.")
+                        .device(state.serial.clone()));
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        }
         self.adb
             .pull(&state.serial, &state.remote_path, &local_path)
             .await
@@ -554,6 +605,26 @@ impl Recorder {
             )
             .device(state.serial.clone()));
         }
+        let bytes = std::fs::read(&local_path).map_err(|error| {
+            ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                format!("pulled recording cannot be read locally; remote copy preserved: {error}"),
+            )
+            .device(state.serial.clone())
+        })?;
+        if bytes.len() as u64 != size {
+            return Err(ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                "pulled recording size changed during read; remote copy preserved",
+            )
+            .device(state.serial.clone()));
+        }
+        let artifact = run.write_binary_artifact(
+            &state.local_relative_path,
+            "recording",
+            Some("Android screen recording"),
+            &bytes,
+        )?;
         let _ = self
             .adb
             .shell_args(
@@ -580,12 +651,6 @@ impl Recorder {
                 None,
             )
             .await;
-        let artifact = run.write_binary_artifact(
-            &state.local_relative_path,
-            "recording",
-            Some("Android screen recording"),
-            &std::fs::read(&local_path).unwrap_or_default(),
-        )?;
         let stopped_at = now_rfc3339();
         let duration_ms = elapsed_since_rfc3339(&state.started_at, Utc::now())
             .unwrap_or_else(|| started.elapsed().as_millis() as u64);

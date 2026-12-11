@@ -152,7 +152,8 @@ impl CliContext {
         let mut config = ForgeConfig::load(&paths)?;
         paths = paths.with_artifact_dir(&config.artifact_dir);
         config.paths = paths.clone();
-        let toolchain = Toolchain::discover(&config);
+        let toolchain = Toolchain::discover(&config)
+            .with_remote_adb_overrides(cli.adb_host.clone(), cli.adb_port.clone());
         Ok(Self {
             paths,
             config,
@@ -174,11 +175,15 @@ impl CliContext {
 
     pub fn adb(&self) -> Result<AdbClient> {
         let path = self.toolchain.require_adb()?;
-        Ok(AdbClient::new(
+        let client = AdbClient::new(
             path,
             self.trace,
             Duration::from_secs(self.config.file.timeouts.adb_secs.max(1)),
-        ))
+        );
+        Ok(match self.toolchain.remote_adb_server()? {
+            Some(server) => client.with_remote_server(Some(server)),
+            None => client,
+        })
     }
 
     pub fn inspector(&self) -> ApkInspector {

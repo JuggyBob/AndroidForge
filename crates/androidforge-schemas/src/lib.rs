@@ -1,6 +1,6 @@
 //! Embedded JSON Schemas for AndroidForge command results.
 //!
-//! This crate is the single publishable home of the 38 schema files under
+//! This crate is the single publishable home of the 41 schema files under
 //! `schema/`. The CLI embeds them through this registry so a packaged
 //! `androidforge` binary carries its schemas without depending on the
 //! repository layout.
@@ -100,6 +100,11 @@ pub fn schema_files() -> Vec<(&'static str, &'static str)> {
             "visual-diff.schema.json",
             include_str!("../schema/visual-diff.schema.json"),
         ),
+        ("job.schema.json", include_str!("../schema/job.schema.json")),
+        (
+            "session-watch.schema.json",
+            include_str!("../schema/session-watch.schema.json"),
+        ),
         (
             "session-list.schema.json",
             include_str!("../schema/session-list.schema.json"),
@@ -160,6 +165,10 @@ pub fn schema_files() -> Vec<(&'static str, &'static str)> {
             "report.schema.json",
             include_str!("../schema/report.schema.json"),
         ),
+        (
+            "export.schema.json",
+            include_str!("../schema/export.schema.json"),
+        ),
     ]
 }
 
@@ -172,4 +181,4 @@ pub fn schema(name: &str) -> Option<&'static str> {
 }
 
 /// Number of embedded schemas.
-pub const SCHEMA_COUNT: usize = 38;
+pub const SCHEMA_COUNT: usize = 41;

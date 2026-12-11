@@ -5,6 +5,7 @@ pub mod inspector;
 pub mod logcat;
 pub mod maintenance;
 pub mod matrix;
+pub mod multi_device;
 pub mod operations;
 pub mod overview;
 pub mod ownership;
@@ -13,6 +14,7 @@ pub mod runs;
 pub mod sessions;
 pub mod settings;
 pub mod setup;
+pub mod timeline;
 pub mod tools;
 pub mod triage;
 
@@ -39,11 +41,13 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         Page::Context => context::show(app, ui),
         Page::Matrix => matrix::show(app, ui),
         Page::Devices => devices::show(app, ui),
+        Page::MultiDevice => multi_device::show(app, ui),
         Page::Sessions => sessions::show(app, ui),
         Page::Ownership => ownership::show(app, ui),
         Page::Runs => runs::show(app, ui),
         Page::Triage => triage::show(app, ui),
         Page::Compare => compare::show(app, ui),
+        Page::Timeline => timeline::show(app, ui),
         Page::Logcat => logcat::show(app, ui),
         Page::Inspector => inspector::show(app, ui),
         Page::Maintenance => maintenance::show(app, ui),

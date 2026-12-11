@@ -624,7 +624,9 @@ pub struct ScenarioRunResult {
 
 impl ScenarioRunResult {
     pub fn is_pass(&self) -> bool {
-        !self.iterations.is_empty() && self.iterations.iter().all(|iteration| iteration.passed)
+        !self.dry_run
+            && !self.iterations.is_empty()
+            && self.iterations.iter().all(|iteration| iteration.passed)
     }
 }
 
@@ -937,10 +939,22 @@ async fn run_iteration(
 /// CLI without performing any device work.
 pub fn summarize(manifest: &ScenarioManifest, iterations: &[IterationResult]) -> ScenarioSummary {
     let total = iterations.len() as u32;
-    let passed = iterations
-        .iter()
-        .filter(|iteration| iteration.passed)
-        .count() as u32;
+    let all_planned = !iterations.is_empty()
+        && iterations
+            .iter()
+            .flat_map(|iteration| &iteration.steps)
+            .all(|step| step.status == "planned")
+        && iterations
+            .iter()
+            .any(|iteration| !iteration.steps.is_empty());
+    let passed = if all_planned {
+        0
+    } else {
+        iterations
+            .iter()
+            .filter(|iteration| iteration.passed)
+            .count() as u32
+    };
     let pass_rate = if total == 0 {
         0.0
     } else {
@@ -1042,7 +1056,12 @@ fn iteration_report(manifest: &ScenarioManifest, iteration: &IterationResult) ->
             };
             RunStep {
                 id: format!("step-{:03}", record.index + 1),
-                name: record.kind.clone(),
+                name: format!(
+                    "{:03}:{}:{}",
+                    record.index + 1,
+                    record.kind,
+                    record.audited_operation
+                ),
                 command: record.audited_operation.clone(),
                 status,
                 exit_code: Some(if status == StepStatus::Failed { 1 } else { 0 }),
@@ -1332,10 +1351,14 @@ text = "Welcome"
         let summary = summarize(&manifest, &iterations);
         assert_eq!(summary.flake.min_runs, 3);
         assert_eq!(
-            summary.flake.classifications.get("tap").map(String::as_str),
+            summary
+                .flake
+                .classifications
+                .get("001:tap:tap")
+                .map(String::as_str),
             Some("flaky")
         );
-        assert_eq!(summary.flake.flaky_steps, vec!["tap".to_string()]);
+        assert_eq!(summary.flake.flaky_steps, vec!["001:tap:tap".to_string()]);
         assert!(summary.flake.heuristic.contains("flaky"));
     }
 
@@ -1353,7 +1376,11 @@ text = "Welcome"
         let summary = summarize(&manifest, &iterations);
         assert_eq!(summary.flake.min_runs, 2);
         assert_eq!(
-            summary.flake.classifications.get("tap").map(String::as_str),
+            summary
+                .flake
+                .classifications
+                .get("001:tap:tap")
+                .map(String::as_str),
             Some("insufficient_evidence")
         );
         assert!(summary.flake.flaky_steps.is_empty());

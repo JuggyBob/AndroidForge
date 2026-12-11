@@ -552,6 +552,9 @@ fn examples(path: &str, arguments: &[CatalogArg]) -> Vec<String> {
             "androidforge diagnostics logcat watch --session <ID> --redact-patterns ghp_,AKIA --json",
         ],
         "report bundle" => &["androidforge report bundle latest --redact-secrets --json"],
+        "report export" => {
+            &["androidforge report export latest --preview --output bundle.zip --json"]
+        }
         "tools install" => &["androidforge tools install maestro --yes --json"],
         "tools status" => &["androidforge tools status maestro --json"],
         "tools catalog" => &["androidforge tools catalog --json"],

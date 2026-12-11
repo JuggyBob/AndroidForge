@@ -2417,6 +2417,10 @@ async fn logcat_start(ctx: &CliContext, args: &LogcatStartArgs) -> Result<Comman
     // Persist the sidecar before starting the detached capture so a failed
     // write can never leave an unredacted capture with no record of the prefixes.
     if !args.redact_patterns.is_empty() {
+        let pre_stream = LogcatStream::new(ctx.adb()?, ctx.paths.clone());
+        if pre_stream.load(&session.id)?.is_some() {
+            return Err(ForgeError::new(ErrorCode::DeviceBusy, "a logcat capture is already active for this session; refusing to overwrite its redaction sidecar").with_suggestion("Stop the current capture first, then start a new one.").session(session.id.clone()));
+        }
         let sidecar = redaction_sidecar_path(ctx, &session.id);
         if let Some(parent) = sidecar.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
@@ -2538,7 +2542,22 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
     let sidecar = redaction_sidecar_path(ctx, &session.id);
     let mut extra_redaction = false;
     if sidecar.is_file() {
-        let value: serde_json::Value = read_json(&sidecar)?;
+        let value: serde_json::Value = match read_json(&sidecar) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = androidforge_process::kill_tree_verified(state.local_pid, &["adb"]);
+                let wrapped = ForgeError::new(ErrorCode::UnsupportedOperation, format!("logcat redaction sidecar is corrupt ({})", error.message()))
+                    .with_suggestion(format!("The capture process was stopped. Delete the corrupt sidecar {} and re-run stop to finalize without custom patterns, or discard the capture state manually.", sidecar.display()))
+                    .session(session.id.clone());
+                let _ = run.finish_step_failure(step, &wrapped, Vec::new());
+                if state.finalize_on_stop {
+                    let _ = run.finalize_failure(&wrapped);
+                } else {
+                    let _ = run.save();
+                }
+                return Err(wrapped);
+            }
+        };
         let patterns = value
             .get("patterns")
             .and_then(serde_json::Value::as_array)
@@ -2551,11 +2570,24 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
             .ok_or_else(|| {
                 ForgeError::new(
                     ErrorCode::UnsupportedOperation,
-                    "logcat redaction sidecar is invalid; the capture will not be finalized",
+                    "logcat redaction sidecar is invalid",
                 )
-                .with_suggestion("Restart the capture with `diagnostics logcat start`.")
+                .with_suggestion("The sidecar will be treated as corrupt on stop; delete it explicitly to finalize without custom patterns, or discard the capture.")
                 .session(session.id.clone())
-            })?;
+            });
+        let patterns = match patterns {
+            Ok(patterns) => patterns,
+            Err(error) => {
+                let _ = androidforge_process::kill_tree_verified(state.local_pid, &["adb"]);
+                let _ = run.finish_step_failure(step, &error, Vec::new());
+                if state.finalize_on_stop {
+                    let _ = run.finalize_failure(&error);
+                } else {
+                    let _ = run.save();
+                }
+                return Err(error);
+            }
+        };
         extra_redaction = !patterns.is_empty();
         if extra_redaction {
             let state = stream.load(&session.id)?.ok_or_else(|| {
@@ -2565,7 +2597,7 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
                 )
                 .session(session.id.clone())
             })?;
-            androidforge_process::kill_tree(state.local_pid);
+            let _ = androidforge_process::kill_tree_verified(state.local_pid, &["adb"]);
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             let raw_path = std::path::PathBuf::from(&state.run_dir).join(&state.raw_relative_path);
             if raw_path.is_file() {

@@ -79,6 +79,8 @@ pub struct App {
     pub wireless_error: Option<String>,
     pub wireless_loading: bool,
     pub matrix: MatrixState,
+    pub timeline: TimelineState,
+    pub multi_device: MultiDeviceState,
     pub compare: CompareState,
     pub compare_form: CompareForm,
     pub logcat: LogcatState,
@@ -166,6 +168,8 @@ impl App {
             wireless_error: None,
             wireless_loading: false,
             matrix: MatrixState::default(),
+            timeline: TimelineState::default(),
+            multi_device: MultiDeviceState::default(),
             compare: CompareState::default(),
             compare_form: CompareForm::default(),
             logcat: LogcatState::default(),
@@ -305,7 +309,10 @@ impl App {
             self.page = page;
             self.page_animation_started = Instant::now();
             self.page_scroll_reset = true;
-            if !matches!(page, Page::Runs | Page::Triage) {
+            if !matches!(
+                page,
+                Page::Runs | Page::Triage | Page::Timeline | Page::MultiDevice
+            ) {
                 self.run_detail = None;
             }
             if page == Page::Logcat && self.logcat.session_id.is_none() {
@@ -320,6 +327,16 @@ impl App {
     pub fn open_settings(&mut self) {
         self.settings_open = false;
         self.set_page(Page::Settings);
+    }
+    /// Milestone 5 navigation: load a run through the existing report
+    /// pipeline and show its evidence timeline. Resets cached timeline
+    /// aggregates so the new run's bundle is built on first render.
+    pub fn open_timeline(&mut self, run_id: String, ctx: &egui::Context) {
+        self.selected_run = Some(run_id.clone());
+        self.timeline.requested_run_id = Some(run_id.clone());
+        self.timeline.reset_for_run();
+        self.open_run(run_id, ctx);
+        self.set_page(Page::Timeline);
     }
 
     pub fn open_cli(&self) {
@@ -610,6 +627,8 @@ impl App {
                 | Page::Runs
                 | Page::Triage
                 | Page::Compare
+                | Page::Timeline
+                | Page::MultiDevice
         ) {
             if due(self.refresh.last_doctor, Duration::from_secs(60)) {
                 self.refresh_doctor(ctx);

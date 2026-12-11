@@ -13,6 +13,7 @@ pub mod device;
 pub mod devices;
 pub mod diagnostics;
 pub mod doctor;
+pub mod jobs;
 pub mod maintenance;
 pub mod matrix;
 pub mod mcp;
@@ -35,8 +36,9 @@ use androidforge_core::output::CommandSuccess;
 
 use crate::cli::{
     AppCommand, AppDataCommand, ArtifactsCommand, CaptureCommand, Cli, Command, DevicesCommand,
-    DiagnosticsCommand, EmulatorCommand, FixtureCommand, HookCommand, PortsCommand, ReportCommand,
-    RunCommand, ScenarioCommand, SessionCommand, SnapshotCommand, TestCommand, UiCommand,
+    DiagnosticsCommand, EmulatorCommand, FixtureCommand, HookCommand, JobCommand, PortsCommand,
+    ReportCommand, RunCommand, ScenarioCommand, SessionCommand, SnapshotCommand, TestCommand,
+    UiCommand,
 };
 use crate::context::CliContext;
 
@@ -64,9 +66,19 @@ pub async fn execute(cli: &Cli) -> Result<CommandSuccess> {
             let ctx = CliContext::new(cli)?;
             adb::run(&ctx, args).await
         }
+        Command::Session {
+            command: SessionCommand::Status(args),
+        } if args.watch => {
+            let ctx = CliContext::new(cli)?;
+            jobs::session_watch(cli, &ctx, args).await
+        }
         Command::Session { command } => {
             let ctx = CliContext::new(cli)?;
             session::session(&ctx, command).await
+        }
+        Command::Job { command } => {
+            let ctx = CliContext::new(cli)?;
+            jobs::job(&ctx, command).await
         }
         Command::Devices { command } => {
             let ctx = CliContext::new(cli)?;
@@ -265,6 +277,7 @@ pub fn canonical_name(command: &Command) -> String {
         Command::Diagnostics { command } => format!("diagnostics.{}", diagnostics_name(command)),
         Command::Notifications { command } => format!("notifications.{}", nested_name(command)),
         Command::Jobs { command } => format!("jobs.{}", nested_name(command)),
+        Command::Job { command } => format!("job.{}", job_name(command)),
         Command::Alarms { command } => format!("alarms.{}", nested_name(command)),
         Command::Permissions { command } => format!("permissions.{}", nested_name(command)),
         Command::Appops { command } => format!("appops.{}", nested_name(command)),
@@ -294,6 +307,18 @@ pub fn canonical_name(command: &Command) -> String {
     }
 }
 
+fn job_name(command: &JobCommand) -> &'static str {
+    match command {
+        JobCommand::Start(_) => "start",
+        JobCommand::List(_) => "list",
+        JobCommand::Status { .. } => "status",
+        JobCommand::Cancel { .. } => "cancel",
+        JobCommand::Logs(_) => "logs",
+        JobCommand::Wait(_) => "wait",
+        JobCommand::RunWorker { .. } => "__run",
+    }
+}
+
 fn session_name(command: &SessionCommand) -> &'static str {
     match command {
         SessionCommand::Start(_) => "start",
@@ -302,7 +327,13 @@ fn session_name(command: &SessionCommand) -> &'static str {
         SessionCommand::Claim(_) => "claim",
         SessionCommand::List { .. } => "list",
         SessionCommand::Inspect => "inspect",
-        SessionCommand::Status => "status",
+        SessionCommand::Status(args) => {
+            if args.watch {
+                "status.watch"
+            } else {
+                "status"
+            }
+        }
         SessionCommand::Release(_) => "release",
         SessionCommand::Stop(_) => "stop",
         SessionCommand::Use { .. } => "use",
@@ -328,6 +359,12 @@ fn devices_name(command: &DevicesCommand) -> &'static str {
         DevicesCommand::Tag { .. } => "tag",
         DevicesCommand::Shell(_) => "shell",
         DevicesCommand::Input { .. } => "input.tap",
+        DevicesCommand::Remote { command } => match command {
+            crate::cli::DevicesRemoteCommand::Status(_) => "remote.status",
+            crate::cli::DevicesRemoteCommand::Connect(_) => "remote.connect",
+            crate::cli::DevicesRemoteCommand::Disconnect(_) => "remote.disconnect",
+            crate::cli::DevicesRemoteCommand::List => "remote.list",
+        },
     }
 }
 
@@ -376,10 +413,10 @@ fn app_name(command: &AppCommand) -> &'static str {
         AppCommand::DataRestore(_) => "data-restore",
         AppCommand::VerifyInstalled(_) => "verify-installed",
         AppCommand::Data { command } => match command {
-            AppDataCommand::Export(_) => "data export",
-            AppDataCommand::Import(_) => "data import",
-            AppDataCommand::Reset(_) => "data reset",
-            AppDataCommand::Seed(_) => "data seed",
+            AppDataCommand::Export(_) => "data-export",
+            AppDataCommand::Import(_) => "data-import",
+            AppDataCommand::Reset(_) => "data-reset",
+            AppDataCommand::Seed(_) => "data-seed",
         },
     }
 }
@@ -496,6 +533,7 @@ fn report_name(command: &ReportCommand) -> &'static str {
         ReportCommand::History(_) => "history",
         ReportCommand::Recurrences(_) => "recurrences",
         ReportCommand::Bundle(_) => "bundle",
+        ReportCommand::Export(_) => "export",
         ReportCommand::Repro(_) => "repro",
         ReportCommand::Import { .. } => "import",
     }

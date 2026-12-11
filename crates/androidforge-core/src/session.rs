@@ -114,6 +114,12 @@ pub struct Session {
     pub lease_expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_ttl_seconds: Option<u64>,
+    /// Number of recorded supervision restarts (see `record_restart`).
+    /// Bounded recovery decisions compare this against the policy budget.
+    #[serde(default)]
+    pub restart_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restart_at: Option<String>,
 }
 
 impl Session {
@@ -156,6 +162,8 @@ impl Session {
             project_root: None,
             lease_expires_at: None,
             lease_ttl_seconds: None,
+            restart_count: 0,
+            last_restart_at: None,
         }
     }
 
@@ -219,9 +227,28 @@ impl Session {
     }
 
     pub fn mark_ready(&mut self, paths: &ForgePaths) -> Result<()> {
-        self.state = SessionState::Ready;
-        self.last_error = None;
-        self.touch(paths)
+        let id = self.id.clone();
+        with_global_lock(paths, || {
+            let mut disk = Session::load(paths, &id)?;
+            if matches!(
+                disk.state,
+                SessionState::Released | SessionState::Failed | SessionState::Abandoned
+            ) {
+                return Err(ForgeError::new(
+                    ErrorCode::SessionExpired,
+                    format!(
+                        "session {} is {:?} and cannot be marked ready",
+                        disk.id, disk.state
+                    ),
+                )
+                .session(disk.id.clone()));
+            }
+            disk.state = SessionState::Ready;
+            disk.last_error = None;
+            disk.touch(paths)?;
+            *self = disk;
+            Ok(())
+        })
     }
 
     pub fn mark_failed(&mut self, paths: &ForgePaths, error: impl Into<String>) -> Result<()> {
@@ -1244,6 +1271,309 @@ fn with_global_lock<T>(paths: &ForgePaths, action: impl FnOnce() -> Result<T>) -
     action()
 }
 
+// ---------------------------------------------------------------------------
+// Session supervision (Milestone 2)
+//
+// `session status --watch` support: a pure evaluation layer over a `Session`
+// plus caller-supplied observations (the core crate has no ADB dependency, so
+// device reachability and log tails arrive via `SupervisionObservation`).
+// Recovery decisions are bounded by a restart budget and always refuse to
+// act on a session owned by someone else: supervision observes, it never
+// steals.
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_RESTARTS: u32 = 3;
+
+/// What one watch tick observed about the outside world. `None` means "not
+/// observed this tick", which is never treated as proof of death.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisionObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_reachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_process_alive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_log_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_stderr_tail: Option<String>,
+}
+
+/// Structured snapshot produced by one supervision tick.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisionSnapshot {
+    pub session_id: String,
+    pub owner: String,
+    pub kind: SessionKind,
+    pub state: SessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    pub alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_reachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_process_alive: Option<bool>,
+    pub heartbeat_age_seconds: i64,
+    pub stale: bool,
+    pub lease_expired: bool,
+    pub operation_active: bool,
+    pub restart_count: u32,
+    /// Log tails are included only when the session is not alive, so a
+    /// healthy tick never drags emulator logs into the stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_log_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_stderr_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    pub checked_at: String,
+}
+
+impl Session {
+    /// Evaluate one watch tick. Emulator pid liveness falls back to a local
+    /// process check when the observation does not carry it.
+    pub fn supervision_snapshot(
+        &self,
+        observation: &SupervisionObservation,
+    ) -> SupervisionSnapshot {
+        let emulator_process_alive = observation
+            .emulator_process_alive
+            .or_else(|| self.emulator_pid.map(androidforge_process::process_exists));
+        let terminal = matches!(
+            self.state,
+            SessionState::Released | SessionState::Failed | SessionState::Abandoned
+        );
+        let alive = if terminal {
+            false
+        } else {
+            match self.kind {
+                SessionKind::Emulator => {
+                    if self.emulator_pid.is_some() {
+                        emulator_process_alive.unwrap_or(false)
+                    } else {
+                        observation.device_reachable.unwrap_or(false)
+                    }
+                }
+                SessionKind::Attached => observation.device_reachable != Some(false),
+            }
+        };
+        let mut notes = Vec::new();
+        if terminal {
+            notes.push(format!("session is in terminal state {:?}", self.state));
+        }
+        if self.kind == SessionKind::Emulator && emulator_process_alive == Some(false) {
+            notes.push("emulator process is not running".to_string());
+        }
+        if observation.device_reachable == Some(false) {
+            notes.push("device is not reachable over ADB".to_string());
+        }
+        if self.is_stale() {
+            notes.push("session heartbeat is stale".to_string());
+        }
+        if self.lease_expired() {
+            notes.push("session lease expired (advisory only)".to_string());
+        }
+        SupervisionSnapshot {
+            session_id: self.id.clone(),
+            owner: self.owner.clone(),
+            kind: self.kind,
+            state: self.state,
+            serial: self.serial.clone(),
+            alive,
+            device_reachable: observation.device_reachable,
+            emulator_pid: self.emulator_pid,
+            emulator_process_alive,
+            heartbeat_age_seconds: self.age_seconds(),
+            stale: self.is_stale(),
+            lease_expired: self.lease_expired(),
+            operation_active: self.operation_active(),
+            restart_count: self.restart_count,
+            emulator_log_tail: if alive {
+                None
+            } else {
+                observation.emulator_log_tail.clone()
+            },
+            emulator_stderr_tail: if alive {
+                None
+            } else {
+                observation.emulator_stderr_tail.clone()
+            },
+            notes,
+            checked_at: now_rfc3339(),
+        }
+    }
+
+    /// Record one supervision restart attempt. Ownership is enforced exactly
+    /// like session release: a mismatched caller needs `force`, and a live
+    /// device lock belonging to another session is never touched here.
+    pub fn record_restart(
+        &mut self,
+        paths: &ForgePaths,
+        caller_owner: Option<&str>,
+        force: bool,
+    ) -> Result<u32> {
+        let id = self.id.clone();
+        with_global_lock(paths, || {
+            let mut disk = Session::load(paths, &id)?;
+            if !force && caller_owner != Some(disk.owner.as_str()) {
+                return Err(ForgeError::new(
+                    ErrorCode::SessionOwnershipMismatch,
+                    format!(
+                        "session {} is owned by '{}', not '{}'",
+                        disk.id,
+                        disk.owner,
+                        caller_owner.unwrap_or("<none>")
+                    ),
+                )
+                .with_suggestion("Supervision never steals another owner's session.")
+                .session(disk.id.clone()));
+            }
+            disk.restart_count = disk.restart_count.saturating_add(1);
+            disk.last_restart_at = Some(now_rfc3339());
+            let count = disk.restart_count;
+            disk.touch(paths)?;
+            *self = disk;
+            Ok(count)
+        })
+    }
+
+    /// Undo a restart charge when the supervised restart attempt failed before
+    /// producing a running emulator, so failed attempts do not burn budget.
+    pub fn refund_restart(&mut self, paths: &ForgePaths) -> Result<()> {
+        let id = self.id.clone();
+        with_global_lock(paths, || {
+            let mut disk = Session::load(paths, &id)?;
+            disk.restart_count = disk.restart_count.saturating_sub(1);
+            disk.touch(paths)?;
+            *self = disk;
+            Ok(())
+        })
+    }
+}
+
+/// Bounded recovery policy for `session status --watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryPolicy {
+    pub auto_restart: bool,
+    pub max_restarts: u32,
+}
+
+impl RecoveryPolicy {
+    /// Policy that restarts a dead emulator session at most `max_restarts`
+    /// times (counted persistently on the session record).
+    pub fn restart_if_dead(max_restarts: u32) -> Self {
+        Self {
+            auto_restart: true,
+            max_restarts,
+        }
+    }
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            auto_restart: false,
+            max_restarts: DEFAULT_MAX_RESTARTS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryAction {
+    None,
+    Restart,
+    Refuse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryDecision {
+    pub action: RecoveryAction,
+    pub reason: String,
+    pub restart_count: u32,
+    pub max_restarts: u32,
+}
+
+/// Decide what (if anything) supervision should do about a snapshot.
+/// Refusals are explicit so a watcher can stop instead of looping forever.
+pub fn decide_recovery(
+    snapshot: &SupervisionSnapshot,
+    policy: &RecoveryPolicy,
+    caller_owner: Option<&str>,
+    force: bool,
+) -> RecoveryDecision {
+    let decision = |action: RecoveryAction, reason: String| RecoveryDecision {
+        action,
+        reason,
+        restart_count: snapshot.restart_count,
+        max_restarts: policy.max_restarts,
+    };
+    if snapshot.alive {
+        return decision(RecoveryAction::None, "session is alive".to_string());
+    }
+    if matches!(
+        snapshot.state,
+        SessionState::Released | SessionState::Failed | SessionState::Abandoned
+    ) {
+        return decision(
+            RecoveryAction::Refuse,
+            format!("session is in terminal state {:?}", snapshot.state),
+        );
+    }
+    if snapshot.kind != SessionKind::Emulator {
+        return decision(
+            RecoveryAction::Refuse,
+            "only AndroidForge-launched emulator sessions can be restarted; \
+             an attached device is owned by its external launcher"
+                .to_string(),
+        );
+    }
+    if !force && caller_owner.is_some_and(|caller| caller != snapshot.owner) {
+        return decision(
+            RecoveryAction::Refuse,
+            format!(
+                "session is owned by '{}'; supervision never steals another owner's session",
+                snapshot.owner
+            ),
+        );
+    }
+    if !policy.auto_restart {
+        return decision(
+            RecoveryAction::None,
+            "session is dead and auto-restart is disabled; restart manually with \
+             `androidforge session restart`"
+                .to_string(),
+        );
+    }
+    if snapshot.restart_count >= policy.max_restarts {
+        return decision(
+            RecoveryAction::Refuse,
+            format!(
+                "restart budget exhausted ({}/{})",
+                snapshot.restart_count, policy.max_restarts
+            ),
+        );
+    }
+    decision(
+        RecoveryAction::Restart,
+        "emulator session is dead and restarts remain within the policy budget".to_string(),
+    )
+}
+
+/// One full watch tick: snapshot + bounded recovery decision.
+pub fn evaluate_watch_tick(
+    session: &Session,
+    observation: &SupervisionObservation,
+    policy: &RecoveryPolicy,
+    caller_owner: Option<&str>,
+    force: bool,
+) -> (SupervisionSnapshot, RecoveryDecision) {
+    let snapshot = session.supervision_snapshot(observation);
+    let decision = decide_recovery(&snapshot, policy, caller_owner, force);
+    (snapshot, decision)
+}
+
 fn age_secs(timestamp: &str) -> i64 {
     let Ok(parsed) = DateTime::parse_from_rfc3339(timestamp) else {
         return i64::MAX;
@@ -2042,5 +2372,141 @@ mod tests {
             Session::load(&paths, &session.id).unwrap().state,
             SessionState::Failed
         );
+    }
+
+    fn supervision_session(kind: SessionKind) -> Session {
+        let mut session = Session::new(
+            "Watcher",
+            kind,
+            Some("emulator-5554".to_string()),
+            Some("test_avd".to_string()),
+            Some(5554),
+            true,
+        );
+        session.state = SessionState::Ready;
+        session.emulator_pid = Some(std::process::id());
+        session
+    }
+
+    #[test]
+    fn supervision_alive_emulator_drops_log_tails() {
+        let session = supervision_session(SessionKind::Emulator);
+        let observation = SupervisionObservation {
+            device_reachable: Some(true),
+            emulator_process_alive: Some(true),
+            emulator_log_tail: Some("noise".to_string()),
+            emulator_stderr_tail: Some("noise".to_string()),
+        };
+        let snapshot = session.supervision_snapshot(&observation);
+        assert!(snapshot.alive);
+        assert_eq!(snapshot.emulator_log_tail, None);
+        let decision = decide_recovery(
+            &snapshot,
+            &RecoveryPolicy::restart_if_dead(3),
+            Some("Watcher"),
+            false,
+        );
+        assert_eq!(decision.action, RecoveryAction::None);
+    }
+
+    #[test]
+    fn supervision_dead_emulator_keeps_tails_and_decides_restart() {
+        let session = supervision_session(SessionKind::Emulator);
+        let observation = SupervisionObservation {
+            device_reachable: Some(false),
+            emulator_process_alive: Some(false),
+            emulator_log_tail: Some("qemu crashed".to_string()),
+            emulator_stderr_tail: Some("access violation".to_string()),
+        };
+        let (snapshot, decision) = evaluate_watch_tick(
+            &session,
+            &observation,
+            &RecoveryPolicy::restart_if_dead(3),
+            Some("Watcher"),
+            false,
+        );
+        assert!(!snapshot.alive);
+        assert_eq!(snapshot.emulator_log_tail.as_deref(), Some("qemu crashed"));
+        assert_eq!(decision.action, RecoveryAction::Restart);
+    }
+
+    #[test]
+    fn supervision_refuses_foreign_owner_attached_and_exhausted_budget() {
+        let emulator = supervision_session(SessionKind::Emulator);
+        let dead = SupervisionObservation {
+            device_reachable: Some(false),
+            emulator_process_alive: Some(false),
+            ..SupervisionObservation::default()
+        };
+        let snapshot = emulator.supervision_snapshot(&dead);
+        let foreign = decide_recovery(
+            &snapshot,
+            &RecoveryPolicy::restart_if_dead(3),
+            Some("Other"),
+            false,
+        );
+        assert_eq!(foreign.action, RecoveryAction::Refuse);
+        assert!(foreign.reason.contains("never steals"));
+        // Force is the deliberate takeover path used by session restart.
+        let forced = decide_recovery(
+            &snapshot,
+            &RecoveryPolicy::restart_if_dead(3),
+            Some("Other"),
+            true,
+        );
+        assert_eq!(forced.action, RecoveryAction::Restart);
+
+        let mut exhausted = emulator.clone();
+        exhausted.restart_count = 3;
+        let snapshot = exhausted.supervision_snapshot(&dead);
+        let decision = decide_recovery(
+            &snapshot,
+            &RecoveryPolicy::restart_if_dead(3),
+            Some("Watcher"),
+            false,
+        );
+        assert_eq!(decision.action, RecoveryAction::Refuse);
+        assert!(decision.reason.contains("budget exhausted"));
+
+        let attached = supervision_session(SessionKind::Attached);
+        let snapshot = attached.supervision_snapshot(&SupervisionObservation {
+            device_reachable: Some(false),
+            ..SupervisionObservation::default()
+        });
+        assert!(!snapshot.alive);
+        let decision = decide_recovery(
+            &snapshot,
+            &RecoveryPolicy::restart_if_dead(3),
+            Some("Watcher"),
+            false,
+        );
+        assert_eq!(decision.action, RecoveryAction::Refuse);
+    }
+
+    #[test]
+    fn record_restart_counts_and_enforces_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&temp);
+        let mut session = supervision_session(SessionKind::Emulator);
+        session.create(&paths).unwrap();
+        let error = session
+            .record_restart(&paths, Some("Other"), false)
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::SessionOwnershipMismatch);
+        assert_eq!(
+            session
+                .record_restart(&paths, Some("Watcher"), false)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            session
+                .record_restart(&paths, Some("Watcher"), false)
+                .unwrap(),
+            2
+        );
+        let loaded = Session::load(&paths, &session.id).unwrap();
+        assert_eq!(loaded.restart_count, 2);
+        assert!(loaded.last_restart_at.is_some());
     }
 }

@@ -75,6 +75,26 @@ pub fn process_image_name(pid: u32) -> Option<String> {
     }
 }
 
+/// Terminate only if the live image name matches one of expected substrings (case-insensitive).
+/// Returns false (and does not signal) when identity cannot be positively verified. Guards PID-reuse kills.
+pub fn kill_tree_verified(pid: u32, expected: &[&str]) -> bool {
+    if pid == 0 || expected.is_empty() {
+        return false;
+    }
+    let Some(image) = process_image_name(pid) else {
+        return false;
+    };
+    let lower = image.to_ascii_lowercase();
+    if !expected
+        .iter()
+        .any(|e| lower.contains(&e.to_ascii_lowercase()))
+    {
+        return false;
+    }
+    kill_tree(pid);
+    true
+}
+
 /// Terminate a process and its descendants.
 ///
 /// On Windows `taskkill /T /F` is used. This is a native utility, not a shell,

@@ -190,12 +190,31 @@ pub async fn run(cli: &Cli, args: &ScenarioRunArgs) -> Result<CommandSuccess> {
         serial: &serial,
         run_id: &run_id,
     };
-    let result = run_scenario(&manifest, &options, &executor).await?;
+    let result = match run_scenario(&manifest, &options, &executor).await {
+        Ok(result) => result,
+        Err(error) => {
+            if let Ok(mut run) = RunContext::open(&ctx.paths.artifacts_dir, &run_id, ctx.redactor())
+            {
+                if implicit {
+                    let _ = run.finalize_failure(&error);
+                } else {
+                    let _ = run.save();
+                }
+            }
+            return Err(error);
+        }
+    };
     record_skipped_steps(&ctx, &run_id, &result)?;
 
     // Finalize the run. A scenario with any failed step is a failed run;
     // nested per-step recording already attached each step and its artifacts.
     let mut run = RunContext::open(&ctx.paths.artifacts_dir, &run_id, ctx.redactor())?;
+    let _ = run.write_text_artifact(
+        "scenario/result.json",
+        "scenario_result",
+        Some("Scenario run result with iterations"),
+        &serde_json::to_string_pretty(&result).unwrap_or_default(),
+    );
     if result.is_pass() {
         if implicit {
             run.finalize_pass()?;
@@ -331,7 +350,11 @@ impl CliExecutor<'_> {
                 let request = LaunchRequest::simple(package.clone(), activity.clone(), false);
                 app::launch_request(&self.nested_ctx(), &request)
                     .await
-                    .map(|_| StepOutcome::pass())
+                    .and_then(|launched| {
+                        if launched.result.get("foreground") == Some(&Value::Bool(false)) {
+                            Err(assertion_error(format!("launch of {} did not reach foreground (crashed or failed to start)", package)))
+                        } else { Ok(StepOutcome::pass()) }
+                    })
             }
             ScenarioStep::Install { apk, .. } => {
                 let request = InstallRequest {

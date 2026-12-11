@@ -6,20 +6,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use androidforge_adb::{AdbClient, RemoteServerStatus};
 use androidforge_core::error::{ErrorCode, ForgeError, Result};
 use androidforge_core::model::{Device, DeviceKind};
 use androidforge_core::output::CommandSuccess;
 use androidforge_core::paths::ForgePaths;
 use androidforge_core::session::Session;
+use androidforge_core::toolchain::RemoteAdbServer;
 use androidforge_core::util::{ensure_dir, write_json_atomic};
 use androidforge_diagnostics::{HealthThresholds, collect_health};
 use androidforge_emulator::{DevicePrepareOptions, DevicePreparer};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{
-    DevicesCommand, DevicesEndpointArgs, DevicesHealthArgs, DevicesPairArgs, DevicesScenarioArgs,
-    DevicesTagArgs, DevicesTagCommand, DevicesWaitArgs, PrepareArgs,
+    DevicesCommand, DevicesEndpointArgs, DevicesHealthArgs, DevicesPairArgs, DevicesRemoteCommand,
+    DevicesRemoteStatusArgs, DevicesScenarioArgs, DevicesTagArgs, DevicesTagCommand,
+    DevicesWaitArgs, PrepareArgs,
 };
 use crate::commands::common::{device_human, device_json, prepare_options, success};
 use crate::context::{CliContext, Risk};
@@ -93,6 +97,7 @@ pub async fn devices(ctx: &CliContext, command: &DevicesCommand) -> Result<Comma
         DevicesCommand::Pair(args) => pair(ctx, args).await,
         DevicesCommand::Connect(args) => connect(ctx, args).await,
         DevicesCommand::Disconnect(args) => disconnect(ctx, args).await,
+        DevicesCommand::Remote { command } => remote(ctx, command).await,
         DevicesCommand::Health(args) => health(ctx, args).await,
         DevicesCommand::Scenario(args) => scenario(ctx, args).await,
         DevicesCommand::Tag { command } => device_tag(ctx, command),
@@ -389,6 +394,332 @@ async fn disconnect(ctx: &CliContext, args: &DevicesEndpointArgs) -> Result<Comm
         "devices.disconnect",
         serde_json::to_value(&result)?,
         format!("Disconnected {}.\n", result.endpoint),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Remote ADB server (`devices remote ...`, milestone 7)
+//
+// Configuration is env-first: `ANDROIDFORGE_ADB_HOST` / `ANDROIDFORGE_ADB_PORT`
+// discovered into `Toolchain`, with `--adb-host` / `--adb-port` global flags
+// layered over it by the parent's `CliContext` wiring (see
+// `Toolchain::remote_adb_server_with_overrides`). With no remote configured,
+// every path below behaves exactly like the local commands above.
+// ---------------------------------------------------------------------------
+
+pub const DEVICE_ORIGIN_LOCAL: &str = "local";
+pub const DEVICE_ORIGIN_REMOTE: &str = "remote";
+
+/// A device annotated with where it was listed from. The device object is
+/// flattened so existing shape is preserved and only `origin` is added.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OriginDevice {
+    #[serde(flatten)]
+    pub device: Device,
+    pub origin: String,
+}
+
+/// Serials equal to the remote server endpoint came from that server;
+/// everything else in a single-server listing is local.
+pub fn classify_device_origin(serial: &str, remote_endpoint: Option<&str>) -> &'static str {
+    match remote_endpoint {
+        Some(endpoint) if serial == endpoint => DEVICE_ORIGIN_REMOTE,
+        _ => DEVICE_ORIGIN_LOCAL,
+    }
+}
+
+/// Merge a local listing and a remote listing, keeping source order
+/// (local first). A serial present on both servers appears twice, once
+/// per origin, so no device is silently hidden.
+pub fn merge_device_origins(local: Vec<Device>, remote: Vec<Device>) -> Vec<OriginDevice> {
+    let mut merged = Vec::with_capacity(local.len() + remote.len());
+    merged.extend(local.into_iter().map(|device| OriginDevice {
+        origin: DEVICE_ORIGIN_LOCAL.to_string(),
+        device,
+    }));
+    merged.extend(remote.into_iter().map(|device| OriginDevice {
+        origin: DEVICE_ORIGIN_REMOTE.to_string(),
+        device,
+    }));
+    merged
+}
+
+fn local_adb_client(ctx: &CliContext) -> Result<AdbClient> {
+    let path = ctx.toolchain.require_adb()?;
+    Ok(AdbClient::new(
+        path,
+        ctx.trace,
+        Duration::from_secs(ctx.config.file.timeouts.adb_secs.max(1)),
+    ))
+}
+
+fn configured_remote_server(ctx: &CliContext) -> Result<Option<RemoteAdbServer>> {
+    ctx.toolchain.remote_adb_server()
+}
+
+/// Local client, or the same client retargeted when a remote server is set.
+fn effective_adb_client(ctx: &CliContext) -> Result<AdbClient> {
+    let client = local_adb_client(ctx)?;
+    Ok(match configured_remote_server(ctx)? {
+        Some(server) => client.with_remote_server(Some(server)),
+        None => client,
+    })
+}
+
+fn remote_status_human(status: &RemoteServerStatus) -> String {
+    let mut human = if !status.configured {
+        "Remote ADB server: not configured.\nSet ANDROIDFORGE_ADB_HOST (and optionally ANDROIDFORGE_ADB_PORT), or pass --adb-host/--adb-port, to target a remote runner. Local ADB is unchanged.\n".to_string()
+    } else {
+        format!(
+            "Remote ADB server: {}\nreachable: {}\nadb_version: {}\ndevice_count: {}\n",
+            status.endpoint.as_deref().unwrap_or("-"),
+            status.reachable,
+            status.adb_version.as_deref().unwrap_or("-"),
+            status.device_count
+        )
+    };
+    if let Some(message) = &status.message {
+        human.push_str(&format!("message: {message}\n"));
+    }
+    if let Some(error) = &status.error {
+        human.push_str(&format!("error: {error}\n"));
+    }
+    human
+}
+
+/// Doctor-ready remote status. The parent integrates this into `doctor`
+/// output (`commands::devices::remote_doctor_status(&ctx).await`); this
+/// helper is intentionally infallible so doctor can embed it directly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDoctorStatus {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_version: Option<String>,
+    pub device_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RemoteDoctorStatus {
+    pub fn from_status(status: &RemoteServerStatus) -> Self {
+        Self {
+            configured: status.configured,
+            endpoint: status.endpoint.clone(),
+            reachable: status.reachable,
+            adb_version: status.adb_version.clone(),
+            device_count: status.device_count,
+            message: status.message.clone(),
+            error: status.error.clone(),
+        }
+    }
+
+    pub fn not_configured() -> Self {
+        Self::from_status(&RemoteServerStatus::not_configured())
+    }
+
+    /// Configured but invalid/unusable: doctor reports it instead of failing.
+    pub fn invalid(error: impl Into<String>) -> Self {
+        Self {
+            configured: true,
+            endpoint: None,
+            reachable: false,
+            adb_version: None,
+            device_count: 0,
+            message: Some("remote ADB server configuration is invalid".to_string()),
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// Probe the configured remote server for `doctor` output. Never errors:
+/// invalid configuration and a missing `adb` binary are reported in-band.
+pub async fn remote_doctor_status(ctx: &CliContext) -> RemoteDoctorStatus {
+    let server = match configured_remote_server(ctx) {
+        Ok(server) => server,
+        Err(error) => return RemoteDoctorStatus::invalid(error.message().to_string()),
+    };
+    let Some(server) = server else {
+        return RemoteDoctorStatus::not_configured();
+    };
+    match local_adb_client(ctx) {
+        Ok(client) => RemoteDoctorStatus::from_status(
+            &client
+                .with_remote_server(Some(server))
+                .remote_status()
+                .await,
+        ),
+        Err(error) => {
+            let mut status = RemoteDoctorStatus::invalid(error.message().to_string());
+            status.endpoint = Some(server.endpoint());
+            status.message = Some("remote ADB server cannot be probed".to_string());
+            status
+        }
+    }
+}
+
+async fn remote(ctx: &CliContext, command: &DevicesRemoteCommand) -> Result<CommandSuccess> {
+    match command {
+        DevicesRemoteCommand::Status(args) => remote_status(ctx, args).await,
+        DevicesRemoteCommand::Connect(args) => remote_connect(ctx, args).await,
+        DevicesRemoteCommand::Disconnect(args) => remote_disconnect(ctx, args).await,
+        DevicesRemoteCommand::List => remote_list(ctx).await,
+    }
+}
+
+async fn remote_status(ctx: &CliContext, args: &DevicesRemoteStatusArgs) -> Result<CommandSuccess> {
+    let server = match &args.endpoint {
+        Some(endpoint) => Some(RemoteAdbServer::parse(endpoint)?),
+        None => configured_remote_server(ctx)?,
+    };
+    let Some(server) = server else {
+        let status = RemoteServerStatus::not_configured();
+        return Ok(success(
+            "devices.remote.status",
+            serde_json::to_value(&status)?,
+            remote_status_human(&status),
+        ));
+    };
+    let adb = local_adb_client(ctx)?.with_remote_server(Some(server));
+    let status = adb.remote_status().await;
+    Ok(success(
+        "devices.remote.status",
+        serde_json::to_value(&status)?,
+        remote_status_human(&status),
+    ))
+}
+
+async fn remote_connect(ctx: &CliContext, args: &DevicesEndpointArgs) -> Result<CommandSuccess> {
+    let endpoint = AdbClient::validate_endpoint(&args.endpoint)?;
+    let server = configured_remote_server(ctx)?;
+    if ctx.dry_run {
+        return Ok(success(
+            "devices.remote.connect",
+            serde_json::json!({
+                "dry_run": true,
+                "endpoint": endpoint,
+                "remote_endpoint": server.as_ref().map(|s| s.endpoint()),
+            }),
+            format!(
+                "Would run `adb connect {endpoint}`{}.\n",
+                match &server {
+                    Some(s) => format!(" through remote ADB server {}", s.endpoint()),
+                    None => String::new(),
+                }
+            ),
+        ));
+    }
+    let adb = effective_adb_client(ctx)?;
+    let result = adb.connect(&endpoint).await?;
+    let via = match &server {
+        Some(server) => format!(" via remote ADB server {}", server.endpoint()),
+        None => String::new(),
+    };
+    let human = format!(
+        "{} {}{via}.\nserial: {}\n",
+        if result.already_connected {
+            "Already connected to"
+        } else {
+            "Connected to"
+        },
+        result.endpoint,
+        result.serial.as_deref().unwrap_or("-")
+    );
+    Ok(success(
+        "devices.remote.connect",
+        serde_json::to_value(&result)?,
+        human,
+    ))
+}
+
+async fn remote_disconnect(ctx: &CliContext, args: &DevicesEndpointArgs) -> Result<CommandSuccess> {
+    let endpoint = AdbClient::validate_endpoint(&args.endpoint)?;
+    let server = configured_remote_server(ctx)?;
+    if ctx.dry_run {
+        return Ok(success(
+            "devices.remote.disconnect",
+            serde_json::json!({
+                "dry_run": true,
+                "endpoint": endpoint,
+                "remote_endpoint": server.as_ref().map(|s| s.endpoint()),
+            }),
+            format!("Would run `adb disconnect {endpoint}`.\n"),
+        ));
+    }
+    let adb = effective_adb_client(ctx)?;
+    let result = adb.disconnect(&endpoint).await?;
+    Ok(success(
+        "devices.remote.disconnect",
+        serde_json::to_value(&result)?,
+        format!("Disconnected {}.\n", result.endpoint),
+    ))
+}
+
+async fn remote_list(ctx: &CliContext) -> Result<CommandSuccess> {
+    let server = configured_remote_server(ctx)?;
+    let local_client = local_adb_client(ctx)?;
+    let local_devices = local_client.list_devices(false).await?;
+    let local_count = local_devices.len();
+    let (remote_devices, remote_reachable, remote_error) = match &server {
+        Some(server) => {
+            let status = local_client
+                .remote_client(server.clone())
+                .remote_status()
+                .await;
+            (status.devices, status.reachable, status.error)
+        }
+        None => (Vec::new(), false, None),
+    };
+    let remote_count = remote_devices.len();
+    let merged = merge_device_origins(local_devices, remote_devices);
+    let mut rows = Vec::new();
+    let mut json = Vec::new();
+    for entry in &merged {
+        let owner = ctx.owner_for_serial(&entry.device.serial)?;
+        rows.push(format!(
+            "{} [{}]",
+            device_human(&entry.device, owner.as_ref()),
+            entry.origin
+        ));
+        let mut value = serde_json::to_value(entry)?;
+        if let (Some(object), Some(owner)) = (value.as_object_mut(), owner.as_ref()) {
+            object.insert(
+                "owner".to_string(),
+                serde_json::json!({
+                    "session_id": owner.id,
+                    "owner": owner.owner,
+                    "kind": owner.kind,
+                    "state": owner.state,
+                }),
+            );
+        }
+        json.push(value);
+    }
+    let mut human = if rows.is_empty() {
+        "No devices connected.\n".to_string()
+    } else {
+        format!("{}\n", rows.join("\n"))
+    };
+    if let Some(error) = &remote_error {
+        human.push_str(&format!("warning: remote ADB server error: {error}\n"));
+    }
+    Ok(success(
+        "devices.remote.list",
+        serde_json::json!({
+            "devices": json,
+            "count": merged.len(),
+            "local_count": local_count,
+            "remote_count": remote_count,
+            "remote_configured": server.is_some(),
+            "remote_endpoint": server.as_ref().map(|s| s.endpoint()),
+            "remote_reachable": remote_reachable,
+            "remote_error": remote_error,
+        }),
+        human,
     ))
 }
 
@@ -1987,5 +2318,77 @@ mod device_tag_tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(names, vec![TAG_STORE_FILE.to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use androidforge_core::model::DeviceState;
+
+    use super::*;
+
+    #[test]
+    fn device_origins_are_marked_by_source_and_endpoint_serial() {
+        assert_eq!(
+            classify_device_origin("192.168.1.20:5037", Some("192.168.1.20:5037")),
+            DEVICE_ORIGIN_REMOTE
+        );
+        assert_eq!(
+            classify_device_origin("emulator-5554", Some("192.168.1.20:5037")),
+            DEVICE_ORIGIN_LOCAL
+        );
+        assert_eq!(
+            classify_device_origin("emulator-5554", None),
+            DEVICE_ORIGIN_LOCAL
+        );
+
+        let merged = merge_device_origins(
+            vec![Device::basic("emulator-5554", DeviceState::Device)],
+            vec![
+                Device::basic("R58M123456A", DeviceState::Device),
+                Device::basic("emulator-5554", DeviceState::Device),
+            ],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].device.serial, "emulator-5554");
+        assert_eq!(merged[0].origin, DEVICE_ORIGIN_LOCAL);
+        assert_eq!(merged[1].device.serial, "R58M123456A");
+        assert_eq!(merged[1].origin, DEVICE_ORIGIN_REMOTE);
+        // Same serial on both servers stays visible under both origins.
+        assert_eq!(merged[2].origin, DEVICE_ORIGIN_REMOTE);
+        let json = serde_json::to_value(&merged[1]).unwrap();
+        assert_eq!(json["origin"], "remote");
+        assert_eq!(json["serial"], "R58M123456A");
+    }
+
+    #[test]
+    fn doctor_status_shapes_fake_probe_and_unconfigured_cases() {
+        let fake = RemoteServerStatus::from_probe(
+            Some("192.168.1.20:5037".to_string()),
+            Some("Android Debug Bridge version 1.0.41".to_string()),
+            vec![Device::basic("emulator-5554", DeviceState::Device)],
+            None,
+        );
+        let doctor = RemoteDoctorStatus::from_status(&fake);
+        assert!(doctor.configured && doctor.reachable);
+        assert_eq!(doctor.endpoint.as_deref(), Some("192.168.1.20:5037"));
+        assert_eq!(
+            doctor.adb_version.as_deref(),
+            Some("Android Debug Bridge version 1.0.41")
+        );
+        assert_eq!(doctor.device_count, 1);
+        assert!(doctor.error.is_none());
+
+        let unconfigured = RemoteDoctorStatus::not_configured();
+        assert!(!unconfigured.configured && !unconfigured.reachable);
+        assert!(unconfigured.endpoint.is_none());
+        assert_eq!(unconfigured.device_count, 0);
+
+        let invalid = RemoteDoctorStatus::invalid("bad endpoint".to_string());
+        assert!(invalid.configured && !invalid.reachable);
+        assert_eq!(invalid.error.as_deref(), Some("bad endpoint"));
+        let json = serde_json::to_value(&doctor).unwrap();
+        assert_eq!(json["endpoint"], "192.168.1.20:5037");
+        assert_eq!(json["device_count"], 1);
     }
 }

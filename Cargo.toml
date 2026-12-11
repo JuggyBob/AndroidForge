@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["AndroidForge contributors"]
@@ -28,15 +28,15 @@ keywords = ["android", "adb", "emulator", "testing", "automation"]
 categories = ["command-line-utilities"]
 
 [workspace.dependencies]
-androidforge-core = { version = "1.1.1", path = "crates/androidforge-core" }
-androidforge-process = { version = "1.1.1", path = "crates/androidforge-process" }
-androidforge-adb = { version = "1.1.1", path = "crates/androidforge-adb" }
-androidforge-emulator = { version = "1.1.1", path = "crates/androidforge-emulator" }
-androidforge-app = { version = "1.1.1", path = "crates/androidforge-app" }
-androidforge-ui = { version = "1.1.1", path = "crates/androidforge-ui" }
-androidforge-diagnostics = { version = "1.1.1", path = "crates/androidforge-diagnostics" }
-androidforge-automation = { version = "1.1.1", path = "crates/androidforge-automation" }
-androidforge-schemas = { version = "1.1.1", path = "crates/androidforge-schemas" }
+androidforge-core = { version = "1.2.0", path = "crates/androidforge-core" }
+androidforge-process = { version = "1.2.0", path = "crates/androidforge-process" }
+androidforge-adb = { version = "1.2.0", path = "crates/androidforge-adb" }
+androidforge-emulator = { version = "1.2.0", path = "crates/androidforge-emulator" }
+androidforge-app = { version = "1.2.0", path = "crates/androidforge-app" }
+androidforge-ui = { version = "1.2.0", path = "crates/androidforge-ui" }
+androidforge-diagnostics = { version = "1.2.0", path = "crates/androidforge-diagnostics" }
+androidforge-automation = { version = "1.2.0", path = "crates/androidforge-automation" }
+androidforge-schemas = { version = "1.2.0", path = "crates/androidforge-schemas" }
 
 clap = { version = "4.6", features = ["derive", "env", "string", "wrap_help", "suggestions"] }
 serde = { version = "1.0", features = ["derive"] }

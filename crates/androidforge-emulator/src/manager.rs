@@ -309,7 +309,14 @@ impl EmulatorManager {
                         last_device = Some(device.clone());
                         if device.state.is_operational() && self.adb.is_boot_complete(&serial).await
                         {
-                            let device = self.adb.inspect(&serial).await?;
+                            let device = match self.adb.inspect(&serial).await {
+                                Ok(device) => device,
+                                Err(error) => {
+                                    last_error = Some(error.message().to_string());
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    continue;
+                                }
+                            };
                             return Ok(StartedEmulator {
                                 pid: child.pid,
                                 serial,
@@ -415,6 +422,10 @@ impl EmulatorManager {
                 "emulator did not disappear from both the process table and adb before the stop timeout"
                     .to_string(),
             );
+            return Err(ForgeError::new(ErrorCode::CommandFailed, format!("emulator {serial} did not stop cleanly (process_exited={process_exited}, adb_disconnected={adb_disconnected})") )
+                .with_context("notes", serde_json::to_value(&notes).unwrap_or_default())
+                .with_suggestion("Inspect `androidforge emulator status` and kill the verified emulator PID manually if it persists.")
+                .device(serial.to_string()));
         }
         Ok(StopResult {
             serial: serial.to_string(),
@@ -663,6 +674,174 @@ impl EmulatorManager {
     }
 }
 
+/// Best-effort health assessment for one emulator serial (Milestone 2).
+///
+/// Unlike [`EmulatorStatus`], this type is about the supervision question
+/// "is it alive, and if not, what should happen next?" Log tails are only
+/// carried when the process is known dead, so a healthy result never drags
+/// emulator logs into a watch stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmulatorHealth {
+    pub serial: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_alive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_reachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_completed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_log_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_stderr_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmulatorRecovery {
+    None,
+    Restart,
+    Inspect,
+}
+
+impl EmulatorHealth {
+    pub fn is_alive(&self) -> bool {
+        if self.process_alive == Some(true) {
+            return true;
+        }
+        self.pid.is_none() && self.device_reachable == Some(true)
+    }
+
+    pub fn needs_recovery(&self) -> bool {
+        !self.is_alive()
+            && (self.process_alive == Some(false) || self.device_reachable == Some(false))
+    }
+
+    pub fn recovery_recommendation(&self) -> EmulatorRecovery {
+        if self.is_alive() {
+            EmulatorRecovery::None
+        } else if self.process_alive == Some(false) {
+            EmulatorRecovery::Restart
+        } else if self.needs_recovery() {
+            EmulatorRecovery::Inspect
+        } else {
+            EmulatorRecovery::None
+        }
+    }
+}
+
+/// Pure health assessment from already-observed parts; unit-testable without
+/// a device. Tails are dropped unless the process is known dead.
+#[allow(clippy::too_many_arguments)]
+pub fn assess_health(
+    serial: &str,
+    pid: Option<u32>,
+    process_alive: Option<bool>,
+    device_reachable: Option<bool>,
+    adb_state: Option<String>,
+    boot_completed: Option<bool>,
+    emulator_log_tail: Option<String>,
+    emulator_stderr_tail: Option<String>,
+) -> EmulatorHealth {
+    let dead = process_alive == Some(false);
+    let device_reachable = if dead { Some(false) } else { device_reachable };
+    let mut notes = Vec::new();
+    if dead {
+        notes.push(
+            "emulator process is not running (dead process overrides stale ADB reachability)"
+                .to_string(),
+        );
+    }
+    if device_reachable == Some(false) {
+        notes.push("device is not reachable over ADB".to_string());
+    }
+    EmulatorHealth {
+        serial: serial.to_string(),
+        pid,
+        process_alive,
+        device_reachable,
+        adb_state,
+        boot_completed,
+        emulator_log_tail: dead.then_some(emulator_log_tail).flatten(),
+        emulator_stderr_tail: dead.then_some(emulator_stderr_tail).flatten(),
+        notes,
+    }
+}
+
+/// Read bounded emulator log tails; missing or empty files become `None`.
+pub fn emulator_log_tails(
+    log_path: Option<&Path>,
+    stderr_log_path: Option<&Path>,
+    lines: usize,
+) -> (Option<String>, Option<String>) {
+    let tail = |path: Option<&Path>| -> Option<String> {
+        let path = path?;
+        let text = read_log_tail(path, lines);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| truncate(trimmed, 3000).to_string())
+    };
+    (tail(log_path), tail(stderr_log_path))
+}
+
+impl EmulatorManager {
+    /// Best-effort health check: ADB failures degrade to `device_reachable`
+    /// observations instead of failing the whole assessment, so a watcher can
+    /// keep ticking through a transient ADB outage.
+    pub async fn health(
+        &self,
+        serial: &str,
+        pid: Option<u32>,
+        log_dir: Option<&Path>,
+    ) -> Result<EmulatorHealth> {
+        let process_alive = pid.map(process_exists);
+        let (device_reachable, adb_state, boot_completed) = match self.adb.inspect(serial).await {
+            Ok(device) => (
+                Some(device.state.is_operational()),
+                Some(device.state.as_str().to_string()),
+                device.boot_completed,
+            ),
+            Err(_) => match self.adb.devices_raw().await {
+                Ok(devices) => match devices.iter().find(|device| device.serial == serial) {
+                    Some(device) => (
+                        Some(device.state.is_operational()),
+                        Some(device.state.as_str().to_string()),
+                        device.boot_completed,
+                    ),
+                    None => (Some(false), None, None),
+                },
+                Err(_) => (None, None, None),
+            },
+        };
+        let (log_tail, stderr_tail) = if process_alive == Some(false) {
+            match (log_dir, console_port_from_serial(serial)) {
+                (Some(dir), Some(port)) => emulator_log_tails(
+                    Some(&self.log_path_for(dir, port)),
+                    Some(&dir.join(format!("emulator-{port}.stderr.log"))),
+                    40,
+                ),
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        Ok(assess_health(
+            serial,
+            pid,
+            process_alive,
+            device_reachable,
+            adb_state,
+            boot_completed,
+            log_tail,
+            stderr_tail,
+        ))
+    }
+}
+
 fn validate_snapshot_name(name: &str) -> Result<()> {
     if name.is_empty()
         || !name
@@ -714,9 +893,23 @@ fn parse_snapshot_list(output: &str) -> Vec<SnapshotInfo> {
 }
 
 fn read_log_tail(path: &Path, lines: usize) -> String {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
+    };
+    const TAIL_WINDOW: u64 = 256 * 1024;
+    let start = metadata.len().saturating_sub(TAIL_WINDOW);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file.take(TAIL_WINDOW).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     androidforge_core::util::tail_lines(&text, lines)
 }
 
@@ -877,5 +1070,73 @@ mod tests {
         let mut notes = Vec::new();
         assert!(!kill_verified_emulator(pid, None, &mut notes));
         assert!(notes[0].contains("executable is unknown"));
+    }
+
+    #[test]
+    fn health_dead_process_keeps_tails_and_recommends_restart() {
+        let health = assess_health(
+            "emulator-5554",
+            Some(4242),
+            Some(false),
+            Some(false),
+            None,
+            None,
+            Some("qemu crashed".to_string()),
+            Some("access violation".to_string()),
+        );
+        assert!(!health.is_alive());
+        assert!(health.needs_recovery());
+        assert_eq!(health.recovery_recommendation(), EmulatorRecovery::Restart);
+        assert_eq!(health.emulator_log_tail.as_deref(), Some("qemu crashed"));
+    }
+
+    #[test]
+    fn health_alive_process_drops_tails() {
+        let health = assess_health(
+            "emulator-5554",
+            Some(4242),
+            Some(true),
+            Some(true),
+            Some("device".to_string()),
+            Some(true),
+            Some("stale log noise".to_string()),
+            None,
+        );
+        assert!(health.is_alive());
+        assert!(!health.needs_recovery());
+        assert_eq!(health.recovery_recommendation(), EmulatorRecovery::None);
+        assert_eq!(
+            health.emulator_log_tail, None,
+            "healthy ticks carry no log tails"
+        );
+    }
+
+    #[test]
+    fn health_unreachable_but_running_process_needs_inspect_not_restart() {
+        let health = assess_health(
+            "emulator-5554",
+            Some(4242),
+            Some(true),
+            Some(false),
+            Some("offline".to_string()),
+            None,
+            None,
+            None,
+        );
+        // The process is alive, so the session is alive; ADB state is a
+        // device problem, not a reason to restart the emulator.
+        assert!(health.is_alive());
+        assert_eq!(health.recovery_recommendation(), EmulatorRecovery::None);
+    }
+
+    #[test]
+    fn emulator_log_tails_handles_missing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("nope.log");
+        assert_eq!(emulator_log_tails(Some(&missing), None, 5), (None, None));
+        let present = temp.path().join("emulator.log");
+        std::fs::write(&present, "one\ntwo\nthree\n").unwrap();
+        let (tail, _) = emulator_log_tails(Some(&present), None, 2);
+        assert_eq!(tail.as_deref(), Some("two\nthree"));
     }
 }

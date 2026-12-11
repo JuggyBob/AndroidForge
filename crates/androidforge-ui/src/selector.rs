@@ -384,12 +384,26 @@ pub struct UiMatch {
     pub scrollable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_clickable: Option<bool>,
+    /// True when a later, unrelated visible node covers this node tap
+    /// centre (see UiHierarchy::covering_nodes). Additive: payloads written
+    /// before this field existed deserialize as false, and false is omitted
+    /// from serialized output so unobscured matches are unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub obscured: bool,
+    /// Observation ref (el-...) of the topmost node covering this node
+    /// centre, present only when obscured is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covering_ref: Option<String>,
     #[serde(default = "default_match_source")]
     pub source: String,
 }
 
 fn default_match_source() -> String {
     "uiautomator".to_string()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Deterministic observation-style element reference for a hierarchy node.
@@ -452,6 +466,7 @@ impl UiMatch {
     }
 
     pub fn from_node(hierarchy: &UiHierarchy, index: usize, node: &UiNode) -> Self {
+        let covering = hierarchy.covering_nodes(node);
         Self {
             index,
             node_id: node.id,
@@ -475,6 +490,10 @@ impl UiMatch {
             parent_clickable: hierarchy
                 .clickable_ancestor(node)
                 .map(|ancestor| ancestor.clickable),
+            obscured: !covering.is_empty(),
+            covering_ref: covering
+                .first()
+                .map(|covering_node| observation_ref(covering_node)),
             source: default_match_source(),
         }
     }
@@ -497,6 +516,8 @@ impl UiMatch {
             focused: false,
             scrollable: false,
             parent_clickable: None,
+            obscured: false,
+            covering_ref: None,
             source: "ocr".to_string(),
         }
     }
@@ -690,7 +711,7 @@ pub fn selector_not_found(hierarchy: &UiHierarchy, selector: &Selector) -> Forge
         .map(|node| {
             serde_json::json!({
                 "path": node.path,
-                "text": node.text,
+                "text": if node.password { Some("[password]".to_string()) } else { node.text.clone() },
                 "content_desc": node.content_desc,
                 "resource_id": node.resource_id,
                 "class": node.class,
@@ -704,11 +725,18 @@ pub fn selector_not_found(hierarchy: &UiHierarchy, selector: &Selector) -> Forge
         .iter()
         .filter(|node| node.visible())
         .filter_map(|node| {
-            node.text
-                .as_ref()
-                .or(node.content_desc.as_ref())
-                .or(node.resource_id.as_ref())
-                .cloned()
+            if node.password {
+                node.content_desc
+                    .as_ref()
+                    .or(node.resource_id.as_ref())
+                    .cloned()
+            } else {
+                node.text
+                    .as_ref()
+                    .or(node.content_desc.as_ref())
+                    .or(node.resource_id.as_ref())
+                    .cloned()
+            }
         })
         .collect::<Vec<_>>();
     labels.sort();
@@ -1041,5 +1069,69 @@ mod tests {
         assert_eq!(labels.len(), 40);
         assert_eq!(error.body().context["visible_labels_total"], 51);
         assert_eq!(error.body().context["visible_labels_truncated"], true);
+    }
+
+    #[test]
+    fn find_enriches_obscured_matches_with_covering_ref() {
+        let hierarchy = UiHierarchy::parse(
+            r#"<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.example:id/root" class="android.widget.FrameLayout" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][1000,1000]">
+    <node index="0" text="Save" resource-id="com.example:id/save" class="android.widget.Button" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[100,100][300,300]" />
+    <node index="1" text="Later" resource-id="com.example:id/later" class="android.widget.Button" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[100,600][300,700]" />
+    <node index="2" text="" resource-id="com.example:id/overlay" class="android.view.View" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[0,0][500,500]" />
+  </node>
+</hierarchy>"#,
+        )
+        .unwrap();
+        let selector = Selector {
+            resource_id: Some("com.example:id/save".to_string()),
+            ..Selector::default()
+        };
+        let matches = find(&hierarchy, &selector).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].obscured);
+        let overlay = hierarchy
+            .nodes
+            .iter()
+            .find(|node| node.resource_id.as_deref() == Some("com.example:id/overlay"))
+            .unwrap();
+        assert_eq!(
+            matches[0].covering_ref.as_deref(),
+            Some(observation_ref(overlay).as_str())
+        );
+        let value = serde_json::to_value(&matches[0]).unwrap();
+        assert_eq!(value["obscured"], true);
+        assert_eq!(
+            value["covering_ref"],
+            matches[0].covering_ref.clone().unwrap()
+        );
+
+        let selector = Selector {
+            resource_id: Some("com.example:id/later".to_string()),
+            ..Selector::default()
+        };
+        let matches = find(&hierarchy, &selector).unwrap();
+        assert_eq!(matches.len(), 1);
+        // Centre (200, 650) is below the overlay bottom edge (500).
+        assert!(!matches[0].obscured);
+        assert_eq!(matches[0].covering_ref, None);
+        let value = serde_json::to_value(&matches[0]).unwrap();
+        assert!(value.get("obscured").is_none());
+        assert!(value.get("covering_ref").is_none());
+
+        // Payloads written before obscured/covering_ref existed still load.
+        let legacy = serde_json::json!({
+            "index": 0,
+            "node_id": 0,
+            "path": "0",
+            "bounds": {"left": 0, "top": 0, "right": 10, "bottom": 10},
+            "clickable": true,
+            "enabled": true,
+            "focused": false,
+            "scrollable": false
+        });
+        let legacy: UiMatch = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.obscured);
+        assert_eq!(legacy.covering_ref, None);
     }
 }

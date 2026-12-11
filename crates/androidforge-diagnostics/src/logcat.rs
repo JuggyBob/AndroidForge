@@ -8,7 +8,7 @@ use androidforge_core::run::RunContext;
 use androidforge_core::util::{
     ensure_dir, now_rfc3339, read_json, short_id, tail_lines, write_atomic, write_json_atomic,
 };
-use androidforge_process::{DetachedSpec, kill_tree, process_exists, spawn_detached};
+use androidforge_process::{DetachedSpec, kill_tree_verified, process_exists, spawn_detached};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -400,7 +400,7 @@ pub fn logcat_line_matches_package(
 
 pub fn filter_logcat(raw: &str, package: &str, pids: &[u32]) -> String {
     let pid_pattern =
-        Regex::new(r"^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEF]/").expect("valid logcat pid regex");
+        Regex::new(r"^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]/").expect("valid logcat pid regex");
     let mut output = String::new();
     for line in raw.lines() {
         let pid = pid_pattern
@@ -416,6 +416,7 @@ pub fn filter_logcat(raw: &str, package: &str, pids: &[u32]) -> String {
 }
 
 pub async fn detect_crashes(adb: &AdbClient, serial: &str, package: &str) -> Result<CrashReport> {
+    let mut read_failures = 0u32;
     let events_output = adb
         .shell_args(
             serial,
@@ -434,7 +435,10 @@ pub async fn detect_crashes(adb: &AdbClient, serial: &str, package: &str) -> Res
         )
         .await
         .map(|output| output.stdout_text())
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            read_failures += 1;
+            String::new()
+        });
     let main_output = adb
         .shell_args(
             serial,
@@ -451,7 +455,15 @@ pub async fn detect_crashes(adb: &AdbClient, serial: &str, package: &str) -> Res
         )
         .await
         .map(|output| output.stdout_text())
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            read_failures += 1;
+            String::new()
+        });
+    if read_failures == 2 {
+        return Err(ForgeError::new(ErrorCode::CommandFailed, "crash detection could not read any logcat buffer from the device")
+            .with_suggestion("The device may have disconnected; an empty crash report must not be treated as no crashes.")
+            .device(serial.to_string()));
+    }
     Ok(parse_crashes(package, &events_output, &main_output))
 }
 
@@ -782,7 +794,7 @@ impl LogcatStream {
         }
         let started = Instant::now();
         if state.status == "capturing" {
-            kill_tree(state.local_pid);
+            let _ = kill_tree_verified(state.local_pid, &["adb"]);
             while process_exists(state.local_pid) && started.elapsed() < Duration::from_secs(8) {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }

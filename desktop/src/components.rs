@@ -137,6 +137,22 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui) {
                     "Compare",
                     None,
                 );
+                nav(
+                    app,
+                    ui,
+                    Page::Timeline,
+                    theme::NavIcon::Runs,
+                    "Timeline",
+                    None,
+                );
+                nav(
+                    app,
+                    ui,
+                    Page::MultiDevice,
+                    theme::NavIcon::Devices,
+                    "Multi-device",
+                    None,
+                );
             });
             nav_group(ui, "LIVE", &mut |ui| {
                 nav(

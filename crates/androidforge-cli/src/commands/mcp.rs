@@ -1395,8 +1395,11 @@ pub fn tool_definitions() -> Vec<Value> {
 /// capability flags are intentionally in this list: an MCP caller cannot
 /// self-approve a physical-device mutation.
 fn is_stripped_global(key: &str) -> bool {
+    // Catalog longs are kebab-case (--allow-physical-data) while this list is
+    // snake-case; normalize before matching or physical flags leak into MCP.
+    let normalized = key.replace('-', "_");
     matches!(
-        key,
+        normalized.as_str(),
         "session"
             | "project"
             | "serial"
@@ -1412,6 +1415,8 @@ fn is_stripped_global(key: &str) -> bool {
             | "allow_physical_install"
             | "allow_physical_input"
             | "dry_run"
+            | "adb_host"
+            | "adb_port"
     )
 }
 
@@ -1427,6 +1432,9 @@ fn generated_tool(command: &crate::commands::catalog::CatalogCommand) -> Value {
         json!({"type": "string", "enum": ["full", "compact", "brief"]}),
     );
     properties.insert("dry_run".to_string(), json!({"type": "boolean"}));
+    properties.insert("run".to_string(), json!({"type": "string"}));
+    properties.insert("adb_host".to_string(), json!({"type": "string"}));
+    properties.insert("adb_port".to_string(), json!({"type": "string"}));
     if command.safety != "read-only" {
         properties.insert(
             "confirm".to_string(),
@@ -1887,6 +1895,7 @@ fn run_cli(argv: &[String]) -> (bool, String, String) {
         }
     };
     let mut child = match Command::new(exe)
+        .env("ANDROIDFORGE_MCP_TOOL_CALL", "1")
         .args(argv)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_handle))
@@ -2059,6 +2068,21 @@ fn push_global(argv: &mut Vec<String>, arguments: &Value) {
     if let Some(profile) = arg_str(arguments, "output_profile") {
         argv.push("--output-profile".to_string());
         argv.push(profile);
+    }
+    if let Some(run) = arg_str(arguments, "run") {
+        argv.push("--run".to_string());
+        argv.push(run);
+    }
+    if let Some(host) = arg_str(arguments, "adb_host") {
+        argv.push("--adb-host".to_string());
+        argv.push(host);
+    }
+    if let Some(port) = arguments.get("adb_port") {
+        let port_text = value_to_arg(port);
+        if let Some(port_text) = port_text {
+            argv.push("--adb-port".to_string());
+            argv.push(port_text);
+        }
     }
 }
 

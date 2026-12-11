@@ -503,7 +503,7 @@ pub async fn install(
         installed_apk_sha256,
         cert_sha256: installed_cert.or_else(|| apk.signature.cert_sha256.clone()),
         debug_signed: apk.signature.debug_signed(),
-        verified: installed_cert_error.is_none(),
+        verified: options.verify_installed && installed_cert_error.is_none(),
         notes: warnings.clone(),
     };
     Ok(InstallResult {

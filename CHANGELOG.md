@@ -4,7 +4,30 @@ All notable changes to AndroidForge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning;
 the 1.0 line is the supported stable contract. Historical pre-1.0 entries are preserved unchanged.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-11
+
+### Added
+
+See the [v1.2.0 release notes](docs/release-notes/v1.2.0.md). This release also carries the v1.2 bug-fix pass (ten-scan review: jobs/session transactions, UI occlusion and text verification, export privacy/path safety, desktop traversal/async safety, remote ADB resolution and binding, automation/diagnostics false-success paths, and catalog/compact contracts). Measured surface: 230 catalog commands, 232 MCP tools, 41/41 schemas.
+
+- **Durable background jobs (M1):** `job start/list/status/cancel/logs/wait` for detached
+  build/test/recording/logcat/command work, with persisted redacted-argv records, redacted logs,
+  a hidden detached worker, and stale/heartbeat reconciliation. Distinct from on-device
+  JobScheduler `jobs`.
+- **Session supervision (M2):** `session status --watch` streams supervision snapshots
+  (NDJSON with `--jsonl`) with bounded `--auto-restart`/`--max-restarts` for dead
+  AndroidForge-launched emulator sessions; another owner's session requires `--force`.
+- **Occlusion-aware UI taps (M3):** tap/long-press resolution fails closed with
+  `E_ELEMENT_OBSCURED` when a later visible element covers the tap centre; the covering
+  element is reported in the error context and `--allow-non-clickable` does not bypass it.
+- **Privacy-safe report export (M4):** `report export <run>` (alias `report bundle --sanitize`)
+  forces secret redaction, rewrites host paths, redacts device serials unless `--keep-serials`,
+  and refuses to write while a suspected secret remains.
+- **Desktop Timeline / Multi-device (M5-M6):** Timeline aggregates a run's steps, events,
+  screenshots, hierarchies, logcat and iterations; the Multi-device wall compares devices/runs.
+- **Remote ADB server (M7):** `--adb-host`/`--adb-port` or `ANDROIDFORGE_ADB_HOST`/
+  `ANDROIDFORGE_ADB_PORT`, `devices remote status/connect/disconnect/list`, and a doctor
+  `remote_adb` probe. Loopback/LAN endpoints only; local ADB is unchanged when unset.
 
 ## [1.1.1] - 2026-12-08
 
@@ -1441,6 +1464,7 @@ First public alpha of the local-first AndroidForge CLI.
 - No GUI, daemon, cloud, telemetry, HTML reports, visual diff, release publishing or signing automation.
 
 [Unreleased]: https://github.com/JuggyBob/AndroidForge/compare/v1.1.1...HEAD
+[1.2.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.2.0
 [1.1.1]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.1
 [1.1.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.0
 [1.0.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.0.0

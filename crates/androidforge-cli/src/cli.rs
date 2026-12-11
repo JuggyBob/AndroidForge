@@ -112,6 +112,27 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub serial: Option<String>,
 
+    /// Remote ADB server host (loopback/LAN only, never a wildcard or public
+    /// address). Also read from ANDROIDFORGE_ADB_HOST. When set, device
+    /// commands target that host's ADB server via ADB_SERVER_SOCKET.
+    #[arg(
+        long = "adb-host",
+        global = true,
+        env = "ANDROIDFORGE_ADB_HOST",
+        value_name = "HOST"
+    )]
+    pub adb_host: Option<String>,
+
+    /// Remote ADB server port (1-65535, default 5037 when a host is set).
+    /// Also read from ANDROIDFORGE_ADB_PORT. Requires --adb-host.
+    #[arg(
+        long = "adb-port",
+        global = true,
+        env = "ANDROIDFORGE_ADB_PORT",
+        value_name = "PORT"
+    )]
+    pub adb_port: Option<String>,
+
     /// Project directory containing .androidforge/project.toml.
     #[arg(long, global = true)]
     pub project: Option<PathBuf>,
@@ -278,6 +299,12 @@ pub enum Command {
     Jobs {
         #[command(subcommand)]
         command: JobsCommand,
+    },
+    /// Durable background jobs: start detached work and inspect, cancel,
+    /// tail or wait for it (`job`, distinct from on-device JobScheduler `jobs`).
+    Job {
+        #[command(subcommand)]
+        command: JobCommand,
     },
     /// Inspect AlarmManager alarms.
     Alarms {
@@ -579,7 +606,7 @@ pub enum SessionCommand {
         owner: Option<String>,
     },
     Inspect,
-    Status,
+    Status(SessionStatusArgs),
     Release(SessionReleaseArgs),
     Stop(SessionStopArgs),
     Use {
@@ -753,6 +780,152 @@ pub struct SessionRestartArgs {
     pub force: bool,
 }
 
+#[derive(Debug, Args, Clone)]
+pub struct SessionStatusArgs {
+    /// Stream repeated supervision snapshots until the session is terminal,
+    /// recovery is refused/exhausted, or --timeout expires. With --jsonl the
+    /// ticks are emitted as NDJSON lines before the final envelope.
+    #[arg(long)]
+    pub watch: bool,
+    /// Watch tick interval, for example 5s. Minimum 500ms.
+    #[arg(long)]
+    pub interval: Option<String>,
+    /// Maximum watch duration, for example 10m. Defaults to 120s.
+    #[arg(long)]
+    pub timeout: Option<String>,
+    /// Restart a dead AndroidForge-launched emulator session, bounded by
+    /// --max-restarts. Never acts on another owner's session without --force.
+    #[arg(long = "auto-restart")]
+    pub auto_restart: bool,
+    /// Persistent restart budget for --auto-restart (default 3).
+    #[arg(long = "max-restarts")]
+    pub max_restarts: Option<u32>,
+    /// Allow supervision to restart a session owned by someone else.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+pub enum JobKindArg {
+    Build,
+    Test,
+    Recording,
+    Logcat,
+    Command,
+}
+
+impl JobKindArg {
+    pub fn as_core_kind(self) -> androidforge_core::jobs::JobKind {
+        match self {
+            Self::Build => androidforge_core::jobs::JobKind::Build,
+            Self::Test => androidforge_core::jobs::JobKind::Test,
+            Self::Recording => androidforge_core::jobs::JobKind::Recording,
+            Self::Logcat => androidforge_core::jobs::JobKind::Logcat,
+            Self::Command => androidforge_core::jobs::JobKind::Command,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JobCommand {
+    /// Start a detached job. The child argv follows `--`; for `--kind build`
+    /// it may be omitted and is resolved from [build.commands.<variant>].
+    Start(JobStartArgs),
+    /// List jobs, newest first. Stale running jobs are reconciled first.
+    List(JobListArgs),
+    /// Show one job record.
+    Status {
+        /// Job id returned by `job start`.
+        job_id: String,
+    },
+    /// Request cancellation and kill the worker process tree.
+    Cancel {
+        /// Job id returned by `job start`.
+        job_id: String,
+    },
+    /// Print a bounded, redacted tail of the job logs.
+    Logs(JobLogsArgs),
+    /// Wait until the job reaches a terminal state (bounded by --timeout).
+    Wait(JobWaitArgs),
+    /// Internal detached worker entry point. Not a public command.
+    #[command(name = "__run", hide = true)]
+    RunWorker {
+        job_id: String,
+        #[arg(last = true)]
+        argv: Vec<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct JobStartArgs {
+    /// Job kind. Build/test/recording/logcat records capture the resolved
+    /// argv; execution is the detached worker running that argv.
+    #[arg(long, value_enum)]
+    pub kind: JobKindArg,
+    /// Human-readable label. Defaults to "<kind> <program>".
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Build variant for `--kind build` when no explicit argv is given.
+    #[arg(long)]
+    pub variant: Option<String>,
+    /// Job timeout, for example 20m. Recording/logcat default to no recorded
+    /// timeout (the worker caps execution at 24h).
+    #[arg(long)]
+    pub timeout: Option<String>,
+    /// Working directory for the job process. Defaults to the project root.
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
+    /// Android package this job operates on, recorded for correlation.
+    #[arg(long)]
+    pub package: Option<String>,
+    /// Program and arguments to run detached, after `--`.
+    #[arg(last = true)]
+    pub argv: Vec<String>,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct JobListArgs {
+    /// Only jobs linked to this session id.
+    #[arg(long = "session-id")]
+    pub session_id: Option<String>,
+    /// Only jobs of this kind.
+    #[arg(long, value_enum)]
+    pub kind: Option<JobKindArg>,
+    /// Only jobs in this status (queued, running, succeeded, failed,
+    /// cancelled, timed_out, interrupted).
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Maximum jobs to return (default 100).
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct JobLogsArgs {
+    /// Job id returned by `job start`.
+    pub job_id: String,
+    /// Lines of tail per stream (default 200).
+    #[arg(long, default_value_t = 200)]
+    pub tail: usize,
+    /// Which stream to show: stdout, stderr or both (default both).
+    #[arg(long, value_parser = ["stdout", "stderr", "both"], default_value = "both")]
+    pub source: String,
+}
+
+#[derive(Debug, Args)]
+pub struct JobWaitArgs {
+    /// Job id returned by `job start`.
+    pub job_id: String,
+    /// Maximum time to wait, for example 20m. Defaults to 300s; expiry is an
+    /// error and the job keeps running.
+    #[arg(long)]
+    pub timeout: Option<String>,
+    /// Poll interval, for example 1s (default 500ms, minimum 100ms).
+    #[arg(long)]
+    pub interval: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum DevicesCommand {
     List,
@@ -766,6 +939,12 @@ pub enum DevicesCommand {
     Connect(DevicesEndpointArgs),
     /// Disconnect a wireless ADB endpoint.
     Disconnect(DevicesEndpointArgs),
+    /// Operate the configured remote ADB server: probe it, connect or
+    /// disconnect a device endpoint through it, or list local vs remote devices.
+    Remote {
+        #[command(subcommand)]
+        command: DevicesRemoteCommand,
+    },
     /// Collect structured, read-only device health.
     Health(DevicesHealthArgs),
     /// Apply one device setting through the typed scenario API.
@@ -846,6 +1025,30 @@ pub struct DevicesPairArgs {
 pub struct DevicesEndpointArgs {
     /// ADB wireless endpoint, for example 192.168.1.20:37521.
     pub endpoint: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DevicesRemoteCommand {
+    /// Probe the configured remote ADB server (reachable, ADB version,
+    /// device count). `--endpoint` overrides the configured server.
+    Status(DevicesRemoteStatusArgs),
+    /// `adb connect` to a device endpoint, through the configured remote
+    /// ADB server when one is set. Secret-safe output.
+    Connect(DevicesEndpointArgs),
+    /// `adb disconnect` from a device endpoint, through the configured
+    /// remote ADB server when one is set. Secret-safe output.
+    Disconnect(DevicesEndpointArgs),
+    /// List devices from the local ADB server and the configured remote
+    /// ADB server side by side, each marked with its origin.
+    List,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct DevicesRemoteStatusArgs {
+    /// Remote ADB server endpoint override, for example 192.168.1.20:5037.
+    /// Loopback/LAN only. Omit to probe the configured server.
+    #[arg(long = "endpoint", value_name = "HOST:PORT")]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2332,12 +2535,12 @@ pub enum JobsCommand {
         package: String,
         job_id: String,
     },
-    Wait(JobWaitArgs),
-    Assert(JobWaitArgs),
+    Wait(DeviceJobWaitArgs),
+    Assert(DeviceJobWaitArgs),
 }
 
 #[derive(Debug, Args)]
-pub struct JobWaitArgs {
+pub struct DeviceJobWaitArgs {
     #[arg(long)]
     pub package: Option<String>,
     #[arg(long)]
@@ -2821,6 +3024,8 @@ pub enum ReportCommand {
     Recurrences(ReportRecurrencesArgs),
     /// Create a portable diagnostic bundle or a Markdown/JSON evidence summary.
     Bundle(ReportBundleArgs),
+    /// Export a privacy-safe, sanitised copy of a run's evidence (directory or ZIP).
+    Export(ReportExportArgs),
     /// Emit a copyable PowerShell reproduction script from a run.
     Repro(ReportReproArgs),
     Import {
@@ -2985,6 +3190,69 @@ pub struct ReportBundleArgs {
     /// Force text redaction even when configured redaction is disabled, then refuse any bundle with a remaining suspected secret.
     #[arg(long)]
     pub redact_secrets: bool,
+    /// Privacy-safe sanitised export, routed to the same implementation as
+    /// `report export`: text artifacts are secret-sanitised, host paths are
+    /// rewritten to `<PROJECT>`/`<HOME>`/`<TEMP>` and device serials are
+    /// redacted unless `--keep-serials` is passed. Prefer `report export`.
+    #[arg(long, alias = "export-sanitized")]
+    pub sanitize: bool,
+    /// With `--sanitize`: print the export manifest and per-file plan without writing anything.
+    #[arg(long)]
+    pub preview: bool,
+    /// With `--sanitize`: replace an existing output instead of refusing it. `--yes` also allows replacement.
+    #[arg(long)]
+    pub force: bool,
+    /// With `--sanitize`: include log artifacts (opt-in in `report export`).
+    #[arg(long = "include-logs")]
+    pub include_logs: bool,
+    /// With `--sanitize`: include UI hierarchy artifacts (opt-in in `report export`).
+    #[arg(long)]
+    pub include_hierarchy: bool,
+    /// With `--sanitize`: keep device serials instead of redacting them.
+    #[arg(long)]
+    pub keep_serials: bool,
+    /// `latest`/`latest-failure` must carry every one of these tags. Repeatable.
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+    /// `latest`/`latest-failure` must have started at or after this RFC3339 timestamp or duration ago.
+    #[arg(long)]
+    pub since: Option<String>,
+}
+
+/// Arguments for the privacy-safe evidence export (`report export`).
+///
+/// This is the canonical Milestone 4 surface; `report bundle --sanitize`
+/// routes to the same implementation as a compatibility alias. Text
+/// artifacts always pass through the secret redactor, host-path rewriting
+/// and (unless `--keep-serials`) device-serial redaction, even when the
+/// configured redaction switches are off; the export manifest records that.
+#[derive(Debug, Args)]
+pub struct ReportExportArgs {
+    /// Run id, `latest` for the newest completed run, or `latest-failure` for
+    /// the newest failed/partial run in this project.
+    pub run: String,
+    /// Output ZIP file (path ends in `.zip`) or output directory. Defaults to
+    /// `<artifacts_dir>/exports/<run>-export`.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+    /// Include screenshot artifacts (binary; copied verbatim, never text-sanitised).
+    #[arg(long)]
+    pub include_screenshots: bool,
+    /// Include log artifacts such as logcat dumps (sanitised like other text).
+    #[arg(long)]
+    pub include_logs: bool,
+    /// Include UI hierarchy artifacts (sanitised like other text).
+    #[arg(long)]
+    pub include_hierarchy: bool,
+    /// Keep device serials in exported text instead of redacting them to `<DEVICE>`.
+    #[arg(long)]
+    pub keep_serials: bool,
+    /// Print the export manifest and per-file plan without writing the bundle.
+    #[arg(long)]
+    pub preview: bool,
+    /// Replace an existing output path instead of refusing it. `--yes` also allows replacement.
+    #[arg(long)]
+    pub force: bool,
     /// `latest`/`latest-failure` must carry every one of these tags. Repeatable.
     #[arg(long = "tag")]
     pub tags: Vec<String>,

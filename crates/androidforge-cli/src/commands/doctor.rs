@@ -384,6 +384,31 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
     ));
     let result = serde_json::to_value(&report)?;
     let mut success = CommandSuccess::new("doctor", result, human);
+    // Remote ADB runner status (additive v1 field): configured endpoint,
+    // reachability, version and device count via the shared device helper.
+    match crate::context::CliContext::new(cli) {
+        Ok(ctx) => {
+            let remote = crate::commands::devices::remote_doctor_status(&ctx).await;
+            if let Ok(value) = serde_json::to_value(&remote)
+                && let Some(object) = success.result.as_object_mut()
+            {
+                object.insert("remote_adb".to_string(), value);
+            }
+        }
+        Err(error) => {
+            if let Some(object) = success.result.as_object_mut() {
+                object.insert(
+                    "remote_adb".to_string(),
+                    serde_json::json!({
+                        "configured": false,
+                        "endpoint": null,
+                        "reachable": false,
+                        "error": error.message().to_string(),
+                    }),
+                );
+            }
+        }
+    }
     if status == "error" {
         success.exit_code = 3;
     }

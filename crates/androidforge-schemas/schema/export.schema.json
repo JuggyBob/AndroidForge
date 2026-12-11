@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://androidforge.local/schema/export.schema.json",
+  "title": "AndroidForge privacy-safe export manifest",
+  "description": "The export-manifest.json written by report export (and report bundle --sanitize) alongside the exported evidence. Additive and permissive: unknown/additional properties are allowed at every level so existing payloads keep validating as the manifest grows.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool_version",
+    "created_at",
+    "preview",
+    "dry_run",
+    "output_format",
+    "output_name",
+    "run",
+    "source",
+    "redaction",
+    "files",
+    "excluded",
+    "totals"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "tool_version": { "type": "string" },
+    "created_at": { "type": "string" },
+    "preview": { "type": "boolean" },
+    "dry_run": { "type": "boolean" },
+    "output_format": {
+      "type": "string",
+      "description": "Export container: zip for a ZIP file or directory for an output directory."
+    },
+    "output_name": { "type": "string" },
+    "run": {
+      "type": "object",
+      "description": "Sanitised summary of the source run (command/serials/paths already rewritten, never raw).",
+      "properties": {
+        "run_id": { "type": "string" },
+        "command": { "type": "string" },
+        "project": { "type": "string" },
+        "status": { "type": "string" },
+        "started_at": { "type": "string" },
+        "ended_at": { "type": ["string", "null"] },
+        "exit_code": { "type": "integer" },
+        "duration_ms": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "source": {
+      "type": "object",
+      "description": "Host paths after placeholder rewriting, e.g. <PROJECT>.",
+      "properties": {
+        "project_root": { "type": "string" },
+        "run_dir": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "redaction": {
+      "type": "object",
+      "properties": {
+        "configured_enabled": { "type": "boolean" },
+        "secret_redaction": {
+          "type": "string",
+          "description": "configured when configured redaction was on, forced_for_export when secret redaction was forced for the export."
+        },
+        "keep_serials": { "type": "boolean" },
+        "counts": {
+          "type": "object",
+          "description": "Redaction category counts only; never matched secret/serial/path values.",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "notes": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": true
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "source": { "type": "string" },
+          "category": { "type": "string" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string" },
+          "sanitized": { "type": "boolean" },
+          "redactions": {
+            "type": "object",
+            "additionalProperties": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "excluded": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "source": { "type": "string" },
+          "category": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "totals": {
+      "type": "object",
+      "properties": {
+        "files_included": { "type": "integer", "minimum": 0 },
+        "files_excluded": { "type": "integer", "minimum": 0 },
+        "bytes_included": { "type": "integer", "minimum": 0 },
+        "redactions_total": { "type": "integer", "minimum": 0 },
+        "scan_truncated": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

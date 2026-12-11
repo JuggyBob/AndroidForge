@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub use androidforge_core::toolchain::RemoteAdbServer;
+
 use androidforge_core::error::{ErrorCode, ForgeError, Result};
 use androidforge_core::model::{Device, DeviceKind, DeviceState};
 use androidforge_process::{CommandOutput, CommandSpec, ProcessError, Runner, shell_quote};
@@ -44,12 +46,85 @@ pub struct WirelessResult {
     pub duration_ms: u64,
 }
 
+/// Probe result for a (possibly remote) ADB server. Secret-safe: only the
+/// endpoint, ADB version line, device count/serials and a truncated error
+/// message are carried, never credentials (ADB servers take none here).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteServerStatus {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_version: Option<String>,
+    #[serde(default)]
+    pub device_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<Device>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RemoteServerStatus {
+    pub fn not_configured() -> Self {
+        Self {
+            configured: false,
+            endpoint: None,
+            reachable: false,
+            adb_version: None,
+            device_count: 0,
+            devices: Vec::new(),
+            message: Some(
+                "no remote ADB server is configured; set ANDROIDFORGE_ADB_HOST / ANDROIDFORGE_ADB_PORT or pass --adb-host/--adb-port"
+                    .to_string(),
+            ),
+            error: None,
+        }
+    }
+
+    /// Shape a probe from fake/real parts: reachable iff an ADB version was
+    /// obtained; `device_count` always mirrors `devices`.
+    pub fn from_probe(
+        endpoint: Option<String>,
+        adb_version: Option<String>,
+        devices: Vec<Device>,
+        error: Option<String>,
+    ) -> Self {
+        let reachable = adb_version.is_some();
+        let configured = endpoint.is_some();
+        let device_count = devices.len();
+        let message = if !configured {
+            Some("no remote ADB server is configured".to_string())
+        } else if !reachable {
+            Some("remote ADB server is unreachable".to_string())
+        } else {
+            None
+        };
+        Self {
+            configured,
+            endpoint,
+            reachable,
+            adb_version,
+            device_count,
+            devices,
+            message,
+            error,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AdbClient {
     pub adb: PathBuf,
     pub runner: Runner,
     pub default_timeout: Duration,
     pub trace: bool,
+    /// Remote ADB server (`ADB_SERVER_SOCKET`); `None` is the historic
+    /// local-server behaviour, byte-identical when unset.
+    pub remote_server: Option<RemoteAdbServer>,
 }
 
 impl AdbClient {
@@ -59,11 +134,88 @@ impl AdbClient {
             runner: Runner::new(trace),
             default_timeout,
             trace,
+            remote_server: None,
         }
     }
 
+    /// Local client retargeted at a remote ADB server. The server value is
+    /// already validated by `RemoteAdbServer` construction; every command
+    /// this client runs then carries `ADB_SERVER_SOCKET=tcp:<host>:<port>`.
+    pub fn new_with_remote_server(
+        adb: PathBuf,
+        trace: bool,
+        default_timeout: Duration,
+        remote_server: Option<RemoteAdbServer>,
+    ) -> Self {
+        let mut client = Self::new(adb, trace, default_timeout);
+        client.remote_server = remote_server;
+        client
+    }
+
+    pub fn with_remote_server(mut self, remote_server: Option<RemoteAdbServer>) -> Self {
+        self.remote_server = remote_server;
+        self
+    }
+
+    /// Retarget at `HOST:PORT` (or bare `HOST`, default port 5037) with the
+    /// same loopback/LAN validation as `Toolchain` remote resolution.
+    pub fn with_remote_endpoint(self, endpoint: &str) -> Result<Self> {
+        Ok(self.with_remote_server(Some(RemoteAdbServer::parse(endpoint)?)))
+    }
+
+    /// A clone of this client talking to `server`; path/trace/timeout kept.
+    pub fn remote_client(&self, server: RemoteAdbServer) -> Self {
+        self.clone().with_remote_server(Some(server))
+    }
+
+    pub fn remote_server(&self) -> Option<&RemoteAdbServer> {
+        self.remote_server.as_ref()
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote_server.is_some()
+    }
+
+    pub fn adb_server_socket(&self) -> Option<String> {
+        self.remote_server
+            .as_ref()
+            .map(|server| server.adb_server_socket())
+    }
+
+    /// Env pairs to set on spawned `adb` processes. Empty for a local client
+    /// so local behaviour (including any inherited `ADB_SERVER_SOCKET`) is
+    /// exactly as before.
+    pub fn server_env(&self) -> Vec<(String, String)> {
+        self.adb_server_socket()
+            .map(|socket| vec![("ADB_SERVER_SOCKET".to_string(), socket)])
+            .unwrap_or_default()
+    }
+
+    fn apply_remote_server_env(&self, spec: CommandSpec) -> CommandSpec {
+        let mut spec = spec;
+        if self.remote_server.is_some() {
+            for (key, value) in self.server_env() {
+                spec = spec.env(key, value);
+            }
+        } else {
+            // Local client: never inherit an ambient ADB_SERVER_SOCKET silently.
+            spec = spec.env_remove("ADB_SERVER_SOCKET");
+        }
+        spec
+    }
+
+    /// Validate a remote ADB *server* endpoint (loopback/LAN only). This is
+    /// stricter than wireless device endpoints: public literals are refused.
+    pub fn validate_remote_endpoint(endpoint: &str) -> Result<String> {
+        Ok(RemoteAdbServer::parse(endpoint)?.endpoint())
+    }
+
     pub fn command_line(&self, serial: Option<&str>, args: &[String]) -> String {
-        let mut parts = vec![self.adb.to_string_lossy().into_owned()];
+        let mut parts = Vec::new();
+        if let Some(socket) = self.adb_server_socket() {
+            parts.push(format!("ADB_SERVER_SOCKET={socket}"));
+        }
+        parts.push(self.adb.to_string_lossy().into_owned());
         if let Some(serial) = serial {
             parts.push("-s".to_string());
             parts.push(serial.to_string());
@@ -93,6 +245,7 @@ impl AdbClient {
         if let Some(max) = max_output {
             spec = spec.max_stdout(max);
         }
+        let spec = self.apply_remote_server_env(spec);
         self.runner
             .run(spec)
             .await
@@ -317,6 +470,7 @@ impl AdbClient {
         if let Some(max) = max_output {
             spec = spec.max_stdout(max);
         }
+        let spec = self.apply_remote_server_env(spec);
         let output = self
             .runner
             .run(spec)
@@ -822,6 +976,36 @@ impl AdbClient {
             .to_string())
     }
 
+    /// Probe the configured remote ADB server: `adb version` decides
+    /// reachability, then `adb devices -l` supplies the device count.
+    /// Never fails: an unconfigured or unreachable server is reported in
+    /// the returned status (error text truncated, no secrets involved).
+    pub async fn remote_status(&self) -> RemoteServerStatus {
+        let Some(server) = &self.remote_server else {
+            return RemoteServerStatus::not_configured();
+        };
+        let endpoint = server.endpoint();
+        match self.version().await {
+            Ok(version) => match self.devices_raw().await {
+                Ok(devices) => {
+                    RemoteServerStatus::from_probe(Some(endpoint), Some(version), devices, None)
+                }
+                Err(error) => RemoteServerStatus::from_probe(
+                    Some(endpoint),
+                    Some(version),
+                    Vec::new(),
+                    Some(truncate_context(error.message())),
+                ),
+            },
+            Err(error) => RemoteServerStatus::from_probe(
+                Some(endpoint),
+                None,
+                Vec::new(),
+                Some(truncate_context(error.message())),
+            ),
+        }
+    }
+
     pub async fn start_server(&self) -> Result<()> {
         self.run_checked(
             None,
@@ -880,6 +1064,7 @@ impl AdbClient {
             .hide_window(true)
             .max_stdout(1024 * 1024)
             .max_stderr(1024 * 1024);
+        let spec = self.apply_remote_server_env(spec);
         Runner::new(false)
             .run(spec)
             .await
@@ -1534,5 +1719,119 @@ mod tests {
             timed_out: false,
         };
         assert!(AdbClient::connect_succeeded(&connected));
+    }
+
+    #[test]
+    fn remote_server_validation_rejects_wildcards_and_public_hosts() {
+        for endpoint in [
+            "127.0.0.1:5037",
+            "[::1]:5037",
+            "192.168.1.20:5037",
+            "localhost:5037",
+            "10.0.0.5:5037",
+        ] {
+            assert!(
+                AdbClient::validate_remote_endpoint(endpoint).is_ok(),
+                "{endpoint}"
+            );
+        }
+        assert_eq!(
+            AdbClient::validate_remote_endpoint("[::1]:5037").unwrap(),
+            "[::1]:5037"
+        );
+        for endpoint in [
+            "0.0.0.0:5037",
+            "*:5037",
+            "[::]:5037",
+            "8.8.8.8:5037",
+            "127.0.0.1:0",
+            "host:notaport",
+            "host:70000",
+            "bad host:5037",
+        ] {
+            let error = AdbClient::validate_remote_endpoint(endpoint).expect_err("rejected");
+            assert_eq!(
+                error.code(),
+                ErrorCode::WirelessEndpointInvalid,
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_client_carries_adb_server_socket_and_local_client_does_not() {
+        let local = AdbClient::new(PathBuf::from("adb"), false, Duration::from_secs(5));
+        assert!(!local.is_remote());
+        assert!(local.remote_server().is_none());
+        assert!(local.server_env().is_empty());
+        assert!(
+            !local
+                .command_line(None, &[s("devices")])
+                .contains("ADB_SERVER_SOCKET")
+        );
+
+        let remote = local
+            .clone()
+            .with_remote_endpoint("192.168.1.20:5037")
+            .unwrap();
+        assert!(remote.is_remote());
+        assert_eq!(
+            remote
+                .remote_server()
+                .map(|server| server.endpoint())
+                .as_deref(),
+            Some("192.168.1.20:5037")
+        );
+        assert_eq!(
+            remote.server_env(),
+            vec![(
+                "ADB_SERVER_SOCKET".to_string(),
+                "tcp:192.168.1.20:5037".to_string()
+            )]
+        );
+        assert!(
+            remote
+                .command_line(None, &[s("devices")])
+                .starts_with("ADB_SERVER_SOCKET=tcp:192.168.1.20:5037 adb")
+        );
+        let v6 = local.clone().with_remote_endpoint("[::1]:5038").unwrap();
+        assert_eq!(v6.adb_server_socket().as_deref(), Some("tcp:[::1]:5038"));
+        assert!(local.with_remote_endpoint("0.0.0.0:5037").is_err());
+    }
+
+    #[test]
+    fn remote_status_shaping_from_fake_probe_parts() {
+        let devices = vec![
+            Device::basic("emulator-5554", DeviceState::Device),
+            Device::basic("192.168.1.20:37521", DeviceState::Device),
+        ];
+        let reachable = RemoteServerStatus::from_probe(
+            Some("192.168.1.20:5037".to_string()),
+            Some("Android Debug Bridge version 1.0.41".to_string()),
+            devices.clone(),
+            None,
+        );
+        assert!(reachable.configured && reachable.reachable);
+        assert_eq!(reachable.device_count, 2);
+        assert_eq!(
+            reachable.adb_version.as_deref(),
+            Some("Android Debug Bridge version 1.0.41")
+        );
+        assert_eq!(reachable.devices.len(), 2);
+
+        let unreachable = RemoteServerStatus::from_probe(
+            Some("192.168.1.20:5037".to_string()),
+            None,
+            Vec::new(),
+            Some("connection refused".to_string()),
+        );
+        assert!(unreachable.configured && !unreachable.reachable);
+        assert_eq!(unreachable.device_count, 0);
+        assert_eq!(unreachable.error.as_deref(), Some("connection refused"));
+
+        let unconfigured = RemoteServerStatus::not_configured();
+        assert!(!unconfigured.configured && !unconfigured.reachable);
+        assert!(unconfigured.endpoint.is_none());
+        assert_eq!(unconfigured.device_count, 0);
     }
 }

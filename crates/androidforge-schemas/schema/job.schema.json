@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://androidforge.local/schema/job.schema.json",
+  "title": "AndroidForge durable job result",
+  "type": "object",
+  "required": ["jobs"],
+  "properties": {
+    "dry_run": { "type": "boolean" },
+    "detached": { "type": "boolean" },
+    "cancel_requested": { "type": "boolean" },
+    "killed": { "type": "boolean" },
+    "worker_pid": { "type": "integer" },
+    "count": { "type": "integer" },
+    "job": { "$ref": "#/$defs/jobRecord" },
+    "jobs": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/jobRecord" }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "jobRecord": {
+      "type": "object",
+      "required": ["schema_version", "id", "kind", "label", "status", "created_at", "updated_at", "heartbeat_at"],
+      "properties": {
+        "schema_version": { "type": "integer" },
+        "id": { "type": "string" },
+        "kind": { "enum": ["build", "test", "recording", "logcat", "command"] },
+        "label": { "type": "string" },
+        "status": { "enum": ["queued", "running", "succeeded", "failed", "cancelled", "timed_out", "interrupted"] },
+        "argv": { "type": "array", "items": { "type": "string" } },
+        "cwd": { "type": "string" },
+        "created_at": { "type": "string" },
+        "started_at": { "type": "string" },
+        "updated_at": { "type": "string" },
+        "heartbeat_at": { "type": "string" },
+        "finished_at": { "type": "string" },
+        "pid": { "type": "integer" },
+        "timeout_seconds": { "type": "integer" },
+        "exit_code": { "type": "integer" },
+        "session_id": { "type": "string" },
+        "run_id": { "type": "string" },
+        "package": { "type": "string" },
+        "device_serial": { "type": "string" },
+        "owner": { "type": "string" },
+        "stdout_log_path": { "type": "string" },
+        "stderr_log_path": { "type": "string" },
+        "artifact_paths": { "type": "array", "items": { "type": "string" } },
+        "error_code": { "type": "string" },
+        "error_message": { "type": "string" },
+        "cancel_requested": { "type": "boolean" },
+        "progress_notes": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": true
+    }
+  }
+}

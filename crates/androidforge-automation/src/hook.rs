@@ -109,9 +109,14 @@ pub async fn run_hook(
     let mut artifacts = Vec::new();
     let mut notes = Vec::new();
     let verification_before = if let Some(verify) = &hook.verify {
-        verification_once(config, adb, session, run, verify, trace)
-            .await
-            .ok()
+        match verification_once(config, adb, session, run, verify, trace).await {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) if verify.must_change => {
+                run.finish_step_failure(step, &error, artifacts.clone())?;
+                return Err(error);
+            }
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -252,7 +257,7 @@ pub async fn run_hook(
             args.push(component.clone());
             let command = format!("am instrument -w -r {}", component);
             let output = adb
-                .shell_args(&serial, &args, Some(timeout), Some(8 * 1024 * 1024))
+                .shell_args_unchecked(&serial, &args, Some(timeout), Some(8 * 1024 * 1024))
                 .await;
             match output {
                 Ok(output) => {
@@ -319,7 +324,17 @@ pub async fn run_hook(
 
     if let Some(output) = &output_text {
         let lower = output.to_ascii_lowercase();
-        if lower.contains("error") && exit_code.unwrap_or(0) != 0 {
+        // am prints device-reported errors and still exits 0, so text is authoritative regardless of exit code (H1).
+        let am_failed = lower.contains("error:")
+            || lower.contains("error ")
+            || lower.contains("failures!!!")
+            || lower.contains("instrumentation_failed")
+            || lower.contains("process crashed")
+            || lower.contains("no activities found")
+            || lower.contains("unable to resolve")
+            || lower.contains("does not exist")
+            || lower.contains("exception");
+        if am_failed || exit_code.unwrap_or(0) != 0 {
             let error = ForgeError::new(ErrorCode::CommandFailed, format!("hook '{name}' failed"))
                 .with_context_string("output", truncate(output.trim(), 4000))
                 .with_artifacts(artifacts.clone());

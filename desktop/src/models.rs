@@ -1259,6 +1259,189 @@ pub struct MaintenanceSummary {
     pub terminal_sessions: Vec<SessionStorage>,
 }
 
+// ---------------------------------------------------------------------------
+// Milestones 5-6 (evidence timeline / multi-device wall) additive view
+// models. These are plain desktop-side aggregates built by
+// `backend::evidence` from the authoritative CLI report / events.ndjson /
+// artifacts; they are not a new wire protocol.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineEventKind {
+    Run,
+    Step,
+    Artifact,
+    Screenshot,
+    Hierarchy,
+    Logcat,
+    Iteration,
+    Checkpoint,
+    #[default]
+    Other,
+}
+
+impl TimelineEventKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Run => "Run",
+            Self::Step => "Step",
+            Self::Artifact => "Artifact",
+            Self::Screenshot => "Screenshot",
+            Self::Hierarchy => "Hierarchy",
+            Self::Logcat => "Logcat",
+            Self::Iteration => "Iteration",
+            Self::Checkpoint => "Checkpoint",
+            Self::Other => "Event",
+        }
+    }
+
+    pub fn filter_key(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Step => "step",
+            Self::Artifact => "artifact",
+            Self::Screenshot => "screenshot",
+            Self::Hierarchy => "hierarchy",
+            Self::Logcat => "logcat",
+            Self::Iteration => "iteration",
+            Self::Checkpoint => "checkpoint",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TimelineEvent {
+    /// Insertion sequence; stable tie-breaker when timestamps tie or are
+    /// missing (steps then remain in step-index order).
+    pub seq: usize,
+    pub timestamp: Option<String>,
+    /// Parsed RFC3339 epoch milliseconds, when the source carried one.
+    pub epoch_ms: Option<i64>,
+    pub kind: TimelineEventKind,
+    pub title: String,
+    pub detail: String,
+    pub status: Option<String>,
+    pub step_index: Option<usize>,
+    pub step_id: Option<String>,
+    pub artifact_path: Option<String>,
+    pub artifact_kind: Option<String>,
+    pub level: Option<String>,
+    pub crash: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TimelineLogLine {
+    pub raw: String,
+    pub timestamp: Option<String>,
+    /// Normalised lowercase level word (verbose/debug/info/warn/error/fatal).
+    pub level: String,
+    pub tag: String,
+    pub message: String,
+    pub crash: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScenarioIterationInfo {
+    pub iteration: u32,
+    pub status: String,
+    pub duration_ms: Option<u64>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HierarchySummary {
+    pub path: String,
+    pub timestamp: Option<String>,
+    pub step_index: Option<usize>,
+    pub node_count: usize,
+    pub package: Option<String>,
+    pub visible_texts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScreenshotInfo {
+    pub path: String,
+    pub timestamp: Option<String>,
+    pub step_index: Option<usize>,
+    pub step_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactClass {
+    Screenshot,
+    Hierarchy,
+    Log,
+    Other,
+}
+
+/// Everything the timeline view needs for one run, aggregated in
+/// `backend::evidence::load_timeline_bundle`.
+#[derive(Debug, Clone, Default)]
+pub struct TimelineBundle {
+    pub run_id: String,
+    pub run_dir: String,
+    pub events: Vec<TimelineEvent>,
+    pub log_lines: Vec<TimelineLogLine>,
+    pub iterations: Vec<ScenarioIterationInfo>,
+    pub screenshots: Vec<ScreenshotInfo>,
+    pub hierarchies: Vec<HierarchySummary>,
+    /// Non-fatal problems (missing events.ndjson, malformed lines, caps).
+    pub warnings: Vec<String>,
+}
+
+/// One-screen release-candidate summary derived from a `RunReport` plus its
+/// timeline bundle. Purely derived; the report stays authoritative.
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseSummary {
+    pub run_id: String,
+    pub status: String,
+    pub command: String,
+    pub project: String,
+    pub started_at: String,
+    pub duration_ms: u64,
+    pub total_steps: usize,
+    pub pass_count: usize,
+    pub fail_count: usize,
+    pub skip_count: usize,
+    pub other_count: usize,
+    pub pass_rate_percent: Option<f64>,
+    pub build_line: String,
+    pub device_line: String,
+    pub failure_line: Option<String>,
+    pub slowest_steps: Vec<String>,
+    pub flaky_highlights: Vec<String>,
+    pub perf_highlights: Vec<String>,
+    pub iteration_summary: Option<String>,
+    pub artifact_count: usize,
+    pub screenshot_count: usize,
+    pub hierarchy_count: usize,
+    pub log_count: usize,
+}
+
+/// One cell of the multi-device wall. Assembled in the view from the
+/// existing device/session/run/health data; fields that no existing source
+/// can supply for a given device stay `None` rather than being guessed.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceWallCell {
+    pub serial: String,
+    pub model: Option<String>,
+    pub manufacturer: Option<String>,
+    pub state: String,
+    pub android_version: Option<String>,
+    pub api_level: Option<u32>,
+    pub battery_level: Option<u32>,
+    pub resolution: Option<String>,
+    pub owner_label: Option<String>,
+    pub session_id: Option<String>,
+    pub foreground_app: Option<String>,
+    /// Where `foreground_app` came from ("device health", "inspector", ...).
+    pub foreground_source: Option<String>,
+    pub latest_screenshot_path: Option<String>,
+    pub latest_run_id: Option<String>,
+    pub latest_run_status: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -280,6 +280,21 @@ impl ForgeError {
     }
 
     pub fn with_artifacts(mut self, artifacts: Vec<ArtifactRef>) -> Self {
+        for artifact in artifacts {
+            if !self
+                .body
+                .artifacts
+                .iter()
+                .any(|existing| existing.path == artifact.path)
+            {
+                self.body.artifacts.push(artifact);
+            }
+        }
+        self
+    }
+
+    /// Replace artifacts entirely (explicit fresh set; rare).
+    pub fn set_artifacts(mut self, artifacts: Vec<ArtifactRef>) -> Self {
         self.body.artifacts = artifacts;
         self
     }

@@ -5,11 +5,11 @@
 All testing, verification and test-campaign execution MUST be delegated to subagents using exactly:
 
 ```text
-opencode-go/hy4-flash-free#high
+opencode/muse-ember-1.1-free#max
 ```
 
-- Always pass `model: "opencode-go/hy4-flash-free#high"` to the `subagent` tool.
-- Never use the `none` variant; `#high` is mandatory.
+- Always pass `model: "opencode/muse-ember-1.1-free#max"` to the `subagent` tool.
+- Never use the `none` variant; `#max` is mandatory.
 - Do not run test campaigns in the primary session. The primary agent may plan tests, review evidence, consolidate results and run a minimal read-only confirmation of an ambiguous result.
 - Use separate subagents for independent test areas or workstreams.
 - If the model is unavailable or fails, stop and report; never fall back to another model or variant silently.
@@ -50,7 +50,7 @@ change.
   is a user-requested release documentation task, not an automatic gate. Do not
   spend release time on line-by-line documentation unless the user requests it.
 - When this documentation work is delegated, use exactly
-  `opencode-go/hy4-flash-free#high`. No other subagent model or variant is
+  `opencode/muse-ember-1.1-free#max`. No other subagent model or variant is
   allowed for architecture documentation work.
 - Keep the documentation current when practical: when a code change invalidates
   an area document or `FULL_ARCHITECTURE.md`, update the owning file and the

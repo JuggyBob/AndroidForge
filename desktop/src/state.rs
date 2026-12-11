@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -27,11 +27,13 @@ pub enum Page {
     Context,
     Matrix,
     Devices,
+    MultiDevice,
     Sessions,
     Ownership,
     Runs,
     Triage,
     Compare,
+    Timeline,
     Logcat,
     Inspector,
     Maintenance,
@@ -39,18 +41,20 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 15] = [
+    pub const ALL: [Page; 17] = [
         Page::Setup,
         Page::Tools,
         Page::Overview,
         Page::Context,
         Page::Matrix,
         Page::Devices,
+        Page::MultiDevice,
         Page::Sessions,
         Page::Ownership,
         Page::Runs,
         Page::Triage,
         Page::Compare,
+        Page::Timeline,
         Page::Logcat,
         Page::Inspector,
         Page::Maintenance,
@@ -65,11 +69,13 @@ impl Page {
             Page::Context => "Context",
             Page::Matrix => "Matrix",
             Page::Devices => "Devices",
+            Page::MultiDevice => "Multi-device",
             Page::Sessions => "Sessions",
             Page::Ownership => "Ownership",
             Page::Runs => "Runs",
             Page::Triage => "Triage",
             Page::Compare => "Compare",
+            Page::Timeline => "Timeline",
             Page::Logcat => "Logcat",
             Page::Inspector => "Inspector",
             Page::Maintenance => "Maintenance",
@@ -699,6 +705,126 @@ impl Default for InspectorState {
     }
 }
 
+/// UI state for the evidence timeline (Milestone 5). The aggregated data
+/// lives in bundle (crate::models::TimelineBundle); it is loaded once per
+/// run through backend::evidence::load_timeline_bundle and cached under
+/// loaded_for (run_id|run_dir).
+pub struct TimelineState {
+    /// Last run requested via the picker / App::open_timeline; prevents a
+    /// request loop while run_detail is still loading.
+    pub requested_run_id: Option<String>,
+    pub loaded_for: Option<String>,
+    pub bundle: Option<crate::models::TimelineBundle>,
+    pub load_error: Option<String>,
+    /// Absolute index into bundle.events.
+    pub selected_event: Option<usize>,
+    pub event_search: String,
+    /// TimelineEventKind::filter_key value, or all.
+    pub kind_filter: String,
+    pub log_package: String,
+    /// Minimum logcat level word (verbose = show everything).
+    pub log_level: String,
+    pub log_crash_only: bool,
+    pub log_search: String,
+    pub show_rc_summary: bool,
+    pub hierarchy_key: Option<String>,
+    pub hierarchy_text: Option<String>,
+    pub hierarchy_error: Option<String>,
+    pub image_cache: HashMap<String, egui::TextureHandle>,
+    pub image_errors: HashMap<String, String>,
+    pub image_order: Vec<String>,
+}
+
+impl Default for TimelineState {
+    fn default() -> Self {
+        Self {
+            requested_run_id: None,
+            loaded_for: None,
+            bundle: None,
+            load_error: None,
+            selected_event: None,
+            event_search: String::new(),
+            kind_filter: "all".to_string(),
+            log_package: String::new(),
+            log_level: "verbose".to_string(),
+            log_crash_only: false,
+            log_search: String::new(),
+            show_rc_summary: true,
+            hierarchy_key: None,
+            hierarchy_text: None,
+            hierarchy_error: None,
+            image_cache: HashMap::new(),
+            image_errors: HashMap::new(),
+            image_order: Vec::new(),
+        }
+    }
+}
+
+impl TimelineState {
+    /// Cache a decoded screenshot, evicting oldest-first beyond 8 textures
+    /// (a full-screen phone frame is about 10 MiB of RGBA).
+    pub fn put_image(&mut self, key: String, texture: egui::TextureHandle) {
+        if !self.image_cache.contains_key(&key) {
+            self.image_order.push(key.clone());
+        }
+        self.image_cache.insert(key.clone(), texture);
+        self.image_errors.remove(&key);
+        while self.image_order.len() > 8 {
+            let oldest = self.image_order.remove(0);
+            self.image_cache.remove(&oldest);
+        }
+    }
+
+    pub fn reset_for_run(&mut self) {
+        self.loaded_for = None;
+        self.bundle = None;
+        self.load_error = None;
+        self.selected_event = None;
+        self.hierarchy_key = None;
+        self.hierarchy_text = None;
+        self.hierarchy_error = None;
+        self.image_cache.clear();
+        self.image_errors.clear();
+        self.image_order.clear();
+    }
+}
+
+/// UI state for the multi-device wall + run comparison (Milestone 6).
+#[derive(Default)]
+pub struct MultiDeviceState {
+    /// Serials ticked for comparison, in tick order.
+    pub selected_serials: Vec<String>,
+    pub active_serial: Option<String>,
+    pub compare_serial_a: Option<String>,
+    pub compare_serial_b: Option<String>,
+    pub compare_run_a: Option<String>,
+    pub compare_run_b: Option<String>,
+    pub image_cache: HashMap<String, egui::TextureHandle>,
+    pub image_errors: HashMap<String, String>,
+    pub image_order: Vec<String>,
+}
+
+impl MultiDeviceState {
+    pub fn put_image(&mut self, key: String, texture: egui::TextureHandle) {
+        if !self.image_cache.contains_key(&key) {
+            self.image_order.push(key.clone());
+        }
+        self.image_cache.insert(key.clone(), texture);
+        self.image_errors.remove(&key);
+        while self.image_order.len() > 8 {
+            let oldest = self.image_order.remove(0);
+            self.image_cache.remove(&oldest);
+        }
+    }
+
+    pub fn toggle_serial(&mut self, serial: &str) {
+        if let Some(pos) = self.selected_serials.iter().position(|s| s == serial) {
+            self.selected_serials.remove(pos);
+        } else {
+            self.selected_serials.push(serial.to_string());
+        }
+    }
+}
 #[derive(Debug, Clone, Default)]
 pub struct SessionForm {
     pub avd: String,

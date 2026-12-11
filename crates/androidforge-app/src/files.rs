@@ -127,10 +127,12 @@ impl AppFiles {
             if let Some(size) = self.remote_size(serial, package, &relative, true).await {
                 remote_size_verified = size == bytes.len() as u64;
                 if !remote_size_verified {
-                    notes.push(format!(
-                        "remote size {size} differs from local size {}",
-                        bytes.len()
-                    ));
+                    return Err(ForgeError::new(
+                        ErrorCode::CommandFailed,
+                        format!("remote size {size} differs from local size {}", bytes.len()),
+                    )
+                    .with_suggestion("The push was truncated or corrupted; retry the transfer.")
+                    .device(serial.to_string()));
                 }
             }
             return Ok(AppFileTransfer {
@@ -189,10 +191,12 @@ impl AppFiles {
         if let Some(size) = self.remote_size(serial, package, &relative, false).await {
             remote_size_verified = size == bytes.len() as u64;
             if !remote_size_verified {
-                notes.push(format!(
-                    "remote size {size} differs from local size {}",
-                    bytes.len()
-                ));
+                return Err(ForgeError::new(
+                    ErrorCode::CommandFailed,
+                    format!("remote size {size} differs from local size {}", bytes.len()),
+                )
+                .with_suggestion("The transfer was truncated or corrupted; retry the push.")
+                .device(serial.to_string()));
             }
         }
         let readback = self
@@ -215,9 +219,14 @@ impl AppFiles {
             Ok(output) if !output.stdout_truncated => {
                 let digest = sha256_hex(&output.stdout);
                 remote_hash_verified = digest == sha256;
-                remote_sha256 = Some(digest);
+                remote_sha256 = Some(digest.clone());
                 if !remote_hash_verified {
-                    notes.push("remote SHA-256 differs from the local file".to_string());
+                    return Err(ForgeError::new(
+                        ErrorCode::CommandFailed,
+                        "remote SHA-256 differs from the local file",
+                    )
+                    .with_context_string("remote_sha256", digest)
+                    .device(serial.to_string()));
                 }
             }
             Ok(_) => notes

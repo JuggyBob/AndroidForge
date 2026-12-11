@@ -378,6 +378,7 @@ impl UiManager {
                                                                     )
                                                                 })
                                                         }
+                                                        // Unknown focus cannot prove staleness; only a positively different foreground package is stale.
                                                         _ => None,
                                                     }
                                                 } else {
@@ -979,7 +980,6 @@ impl UiManager {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         } else {
-            cleared = true;
             notes.push("no text was sent because the requested text was empty".to_string());
         }
 
@@ -999,6 +999,14 @@ impl UiManager {
             .with_suggestion("Run `androidforge ui dump` and inspect the current screen.")
             .device(serial.to_string()));
         };
+        if focused_after.path != focused_node.path {
+            return Err(ForgeError::new(ErrorCode::TextVerificationFailed, "focus moved to a different field during text input; refusing to verify against the wrong field")
+                .with_context("focused_node", serde_json::to_value(UiMatch::from_node(&hierarchy_after, 0, focused_after)).unwrap_or(Value::Null))
+                .with_context_string("expected_path", focused_node.path.clone())
+                .with_context_string("actual_path", focused_after.path.clone())
+                .with_suggestion("Tap the intended field again and retry.")
+                .device(serial.to_string()));
+        }
         let after_text = focused_after.text.clone();
         let mut verified = false;
         if focused_after.password {
@@ -1487,8 +1495,8 @@ impl UiManager {
             if node.scrollable && node.visible() {
                 Some(node.clone())
             } else if let Some(ancestor) = hierarchy
-                .clickable_ancestor(node)
-                .filter(|ancestor| ancestor.scrollable && ancestor.visible())
+                .scrollable_ancestor(node)
+                .filter(|ancestor| ancestor.visible())
             {
                 Some(ancestor.clone())
             } else {
@@ -1639,6 +1647,21 @@ impl UiManager {
             .as_ref()
             .map(crate::selector::observation_ref);
         let container_path = selected_scrollable.as_ref().map(|node| node.path.clone());
+        let covering_pair = selected_scrollable.as_ref().and_then(|node| {
+            hierarchy
+                .covering_nodes(node)
+                .into_iter()
+                .next()
+                .map(|covering| (node, covering))
+        });
+        if let Some((node, covering)) = covering_pair {
+            return Err(ForgeError::new(ErrorCode::ElementObscured, "the scroll container centre is covered by a later element; refusing to scroll through the covering surface")
+                .with_context("element", serde_json::to_value(UiMatch::from_node(hierarchy, 0, node)).unwrap_or(Value::Null))
+                .with_context("covering", serde_json::to_value(UiMatch::from_node(hierarchy, 0, covering)).unwrap_or(Value::Null))
+                .with_suggestion("Dismiss the covering surface first, or target the covering scroll container explicitly.")
+                .device(serial.to_string()));
+        }
+
         let (target, used_node) = if let Some(region) = target_override {
             (region, false)
         } else if let Some(node) = selected_scrollable {
@@ -1655,7 +1678,6 @@ impl UiManager {
                 false,
             )
         };
-        let _ = hierarchy;
         let (x1, y1, x2, y2) = scroll_points(target, direction)?;
         if [x1, y1, x2, y2].iter().any(|value| *value < 0) {
             return Err(ForgeError::new(
@@ -1913,16 +1935,92 @@ impl UiManager {
         })
     }
 
+    /// Resolve the node a tap (or long-press, which shares this path) will
+    /// actually dispatch to, failing closed with E_ELEMENT_OBSCURED when a
+    /// later, unrelated visible node covers that target centre.
+    ///
+    /// Occlusion is evaluated only for an otherwise dispatchable target:
+    /// resolve_tap_target keeps its existing fail-closed errors (disabled
+    /// clickable ancestor, non-clickable without opt-in) ahead of this
+    /// check, and unobscured targets are returned unchanged. The
+    /// allow_non_clickable opt-in deliberately does NOT bypass this check:
+    /// it opts into raw taps on visible non-clickable nodes, it is not an
+    /// obscuration override, and there is no allow-obscured flag. Callers
+    /// who meant the covering surface should target it explicitly.
     fn tap_target<'a>(
         &self,
         hierarchy: &'a UiHierarchy,
         node: &'a UiNode,
     ) -> Result<(&'a UiNode, Option<&'a UiNode>)> {
-        if node.visible() && node.clickable {
+        let (target, ancestor) = self.resolve_tap_target(hierarchy, node)?;
+        let covering = hierarchy.covering_nodes(target);
+        if covering.is_empty() {
+            return Ok((target, ancestor));
+        }
+        let (x, y) = target.bounds.center();
+        let covering_matches: Vec<UiMatch> = covering
+            .iter()
+            .enumerate()
+            .map(|(index, covering_node)| UiMatch::from_node(hierarchy, index, covering_node))
+            .collect();
+        let mut error = ForgeError::new(
+            ErrorCode::ElementObscured,
+            format!(
+                "the matched element is obscured at its tap centre ({x}, {y}); a later element covers that point"
+            ),
+        )
+        .with_context(
+            "element",
+            serde_json::to_value(UiMatch::from_node(hierarchy, 0, target)).unwrap_or(Value::Null),
+        )
+        .with_context(
+            "covering",
+            serde_json::to_value(&covering_matches).unwrap_or(Value::Null),
+        )
+        .with_context("tap_point", serde_json::json!({ "x": x, "y": y }))
+        .with_context("tap_x", x)
+        .with_context("tap_y", y)
+        .with_suggestion(
+            "Dismiss the covering sheet, dialog or overlay first (for example press Back or tap outside it), then retry.",
+        )
+        .with_suggestion(
+            "Scroll the target into view or scroll the covering surface away, then retry.",
+        )
+        .with_suggestion(
+            "Target the covering element explicitly (see the covering matches and covering_ref) if that surface is what you meant to interact with.",
+        );
+        if let Some(covering_ref) = covering_matches
+            .first()
+            .and_then(|covering| covering.reference.clone())
+        {
+            error = error.with_context("covering_ref", covering_ref);
+        }
+        if node.id != target.id {
+            error = error
+                .with_context(
+                    "matched_element",
+                    serde_json::to_value(UiMatch::from_node(hierarchy, 0, node))
+                        .unwrap_or(Value::Null),
+                )
+                .with_context(
+                    "ancestor",
+                    serde_json::to_value(UiMatch::from_node(hierarchy, 0, target))
+                        .unwrap_or(Value::Null),
+                );
+        }
+        Err(error)
+    }
+
+    fn resolve_tap_target<'a>(
+        &self,
+        hierarchy: &'a UiHierarchy,
+        node: &'a UiNode,
+    ) -> Result<(&'a UiNode, Option<&'a UiNode>)> {
+        if node.visible() && (node.clickable || node.long_clickable) {
             return Ok((node, None));
         }
         if self.tap_clickable_ancestor
-            && let Some(ancestor) = hierarchy.clickable_ancestor(node)
+            && let Some(ancestor) = hierarchy.actionable_ancestor(node)
             && ancestor.visible()
         {
             if ancestor.enabled {
@@ -1966,7 +2064,11 @@ impl UiManager {
         // focuses it (this is how ui text reaches its target). Many
         // EditText/TextField nodes report clickable=false with no clickable
         // ancestor, so fail-closed tap logic must not reject them here.
-        if node.visible() && node.enabled && node.editable_like() {
+        if node.visible()
+            && node.enabled
+            && node.editable_like()
+            && !hierarchy.has_disabled_ancestor(node)
+        {
             return Ok((node, None));
         }
         if node.visible() && self.allow_non_clickable {
@@ -2136,8 +2238,11 @@ impl UiManager {
         let after = self.dump(serial).await?;
         let focused_after = after.nodes.iter().find(|candidate| candidate.focused);
         if node.password {
-            notes.push("password field cannot be read back after clearing".to_string());
-            return Ok((true, true));
+            notes.push(
+                "password field cannot be read back after clearing; cleared is reported unverified"
+                    .to_string(),
+            );
+            return Ok((false, false));
         }
         if let Some(after_node) = focused_after {
             if after_node.text_is_placeholder_after_clear() {
@@ -2182,11 +2287,10 @@ impl UiManager {
             }
             let probe_text = probe_node.text.clone();
             if probe_text == after_node.text {
-                notes.push(
-                    "a probe delete did not change the remaining text; treating it as a placeholder"
-                        .to_string(),
-                );
-                return Ok((true, true));
+                return Err(ForgeError::new(ErrorCode::TextVerificationFailed, "a probe delete did not change the remaining text; the field was not cleared")
+                    .with_context("element", serde_json::to_value(UiMatch::from_node(&probe, 0, probe_node)).unwrap_or(Value::Null))
+                    .with_suggestion("The deletes may be intercepted by the IME or a custom editor; retry after tapping the field.")
+                    .device(serial.to_string()));
             }
             if probe_text.as_deref().unwrap_or("").is_empty() {
                 notes.push("a probe delete cleared the remaining text".to_string());
@@ -2716,5 +2820,181 @@ mod tests {
             ),
             StabilityStep::TimedOut
         );
+    }
+
+    fn occlusion_test_manager(allow_non_clickable: bool) -> UiManager {
+        UiManager::new(
+            AdbClient::new(
+                std::path::PathBuf::from("adb"),
+                false,
+                Duration::from_secs(5),
+            ),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            true,
+            false,
+        )
+        .with_allow_non_clickable(allow_non_clickable)
+    }
+
+    fn node_by_resource_id<'a>(hierarchy: &'a UiHierarchy, resource_id: &str) -> &'a UiNode {
+        hierarchy
+            .nodes
+            .iter()
+            .find(|node| node.resource_id.as_deref() == Some(resource_id))
+            .unwrap()
+    }
+
+    const OCCLUDED_XML: &str = r#"<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.example:id/root" class="android.widget.FrameLayout" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][1000,1000]">
+    <node index="0" text="Save" resource-id="com.example:id/save" class="android.widget.Button" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[100,100][300,300]" />
+    <node index="1" text="" resource-id="com.example:id/overlay" class="android.view.View" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[0,0][500,500]" />
+  </node>
+</hierarchy>"#;
+
+    const PARTIALLY_COVERED_XML: &str = r#"<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.example:id/root" class="android.widget.FrameLayout" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][1000,1000]">
+    <node index="0" text="Save" resource-id="com.example:id/save" class="android.widget.Button" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[100,100][300,300]" />
+    <node index="1" text="" resource-id="com.example:id/overlay" class="android.view.View" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[0,0][150,300]" />
+  </node>
+</hierarchy>"#;
+
+    #[test]
+    fn tap_target_rejects_centre_covered_by_later_sibling() {
+        let hierarchy = UiHierarchy::parse(OCCLUDED_XML).unwrap();
+        let manager = occlusion_test_manager(false);
+        let node = node_by_resource_id(&hierarchy, "com.example:id/save");
+        let error = manager.tap_target(&hierarchy, node).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ElementObscured);
+        let body = error.body();
+        assert_eq!(
+            body.context["element"]["resource_id"],
+            "com.example:id/save"
+        );
+        assert_eq!(body.context["element"]["obscured"], true);
+        let covering = body.context["covering"].as_array().unwrap();
+        assert_eq!(covering.len(), 1);
+        assert_eq!(covering[0]["resource_id"], "com.example:id/overlay");
+        assert_eq!(body.context["covering_ref"], covering[0]["ref"]);
+        assert_eq!(body.context["tap_point"]["x"], 200);
+        assert_eq!(body.context["tap_point"]["y"], 200);
+        assert_eq!(body.context["tap_x"], 200);
+        assert_eq!(body.context["tap_y"], 200);
+        assert!(
+            body.suggestions
+                .iter()
+                .any(|text| text.contains("Dismiss the covering"))
+        );
+        assert!(
+            body.suggestions
+                .iter()
+                .any(|text| text.contains("Scroll the target into view"))
+        );
+        assert!(
+            body.suggestions
+                .iter()
+                .any(|text| text.contains("covering element explicitly"))
+        );
+    }
+
+    #[test]
+    fn tap_target_allows_unobscured_and_centre_free_targets() {
+        let hierarchy = UiHierarchy::parse(PARTIALLY_COVERED_XML).unwrap();
+        let manager = occlusion_test_manager(false);
+        let node = node_by_resource_id(&hierarchy, "com.example:id/save");
+        let (target, ancestor) = manager.tap_target(&hierarchy, node).unwrap();
+        assert_eq!(target.id, node.id);
+        assert!(ancestor.is_none());
+
+        // The covering overlay itself remains tappable in the obscured tree.
+        let hierarchy = UiHierarchy::parse(OCCLUDED_XML).unwrap();
+        let overlay = node_by_resource_id(&hierarchy, "com.example:id/overlay");
+        let (target, _) = manager.tap_target(&hierarchy, overlay).unwrap();
+        assert_eq!(target.id, overlay.id);
+    }
+
+    #[test]
+    fn tap_target_checks_occlusion_of_the_resolved_clickable_ancestor() {
+        let unobscured = UiHierarchy::parse(
+            r#"<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.example:id/root" class="android.widget.FrameLayout" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][1000,1000]">
+    <node index="0" text="" resource-id="com.example:id/row" class="android.view.View" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[100,100][400,400]">
+      <node index="0" text="Save" resource-id="com.example:id/label" class="android.widget.TextView" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[100,100][400,400]" />
+    </node>
+  </node>
+</hierarchy>"#,
+        )
+        .unwrap();
+        let manager = occlusion_test_manager(false);
+        let label = node_by_resource_id(&unobscured, "com.example:id/label");
+        // The label descendant covers the row centre, but descendants are
+        // legitimately inside the row, so the ancestor tap proceeds.
+        let (target, ancestor) = manager.tap_target(&unobscured, label).unwrap();
+        assert_eq!(target.resource_id.as_deref(), Some("com.example:id/row"));
+        assert!(ancestor.is_some());
+
+        let obscured = UiHierarchy::parse(
+            r#"<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.example:id/root" class="android.widget.FrameLayout" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][1000,1000]">
+    <node index="0" text="" resource-id="com.example:id/row" class="android.view.View" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[100,100][400,400]">
+      <node index="0" text="Save" resource-id="com.example:id/label" class="android.widget.TextView" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[100,100][400,400]" />
+    </node>
+    <node index="1" text="" resource-id="com.example:id/overlay" class="android.view.View" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[0,0][500,500]" />
+  </node>
+</hierarchy>"#,
+        )
+        .unwrap();
+        let label = node_by_resource_id(&obscured, "com.example:id/label");
+        let error = manager.tap_target(&obscured, label).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ElementObscured);
+        let body = error.body();
+        assert_eq!(body.context["element"]["resource_id"], "com.example:id/row");
+        assert_eq!(
+            body.context["matched_element"]["resource_id"],
+            "com.example:id/label"
+        );
+        assert_eq!(
+            body.context["ancestor"]["resource_id"],
+            "com.example:id/row"
+        );
+        assert_eq!(body.context["tap_x"], 250);
+        assert_eq!(body.context["tap_y"], 250);
+    }
+
+    #[test]
+    fn allow_non_clickable_still_honours_obscuration() {
+        let covered = UiHierarchy::parse(
+            r#"<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.example:id/root" class="android.widget.FrameLayout" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][1000,1000]">
+    <node index="0" text="Save" resource-id="com.example:id/label" class="android.widget.TextView" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[100,100][300,300]" />
+    <node index="1" text="" resource-id="com.example:id/overlay" class="android.view.View" package="com.example" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[0,0][500,500]" />
+  </node>
+</hierarchy>"#,
+        )
+        .unwrap();
+        let raw = occlusion_test_manager(true);
+        let label = node_by_resource_id(&covered, "com.example:id/label");
+        // --allow-non-clickable opts into this raw tap, but it is not an
+        // obscuration override: the covered centre still fails closed.
+        let error = raw.tap_target(&covered, label).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ElementObscured);
+
+        let uncovered = UiHierarchy::parse(
+            r#"<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.example:id/root" class="android.widget.FrameLayout" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][1000,1000]">
+    <node index="0" text="Save" resource-id="com.example:id/label" class="android.widget.TextView" package="com.example" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[100,100][300,300]" />
+  </node>
+</hierarchy>"#,
+        )
+        .unwrap();
+        let label = node_by_resource_id(&uncovered, "com.example:id/label");
+        let (target, _) = raw.tap_target(&uncovered, label).unwrap();
+        assert_eq!(target.id, label.id);
+
+        // Without the opt-in the pre-existing not-actionable error is kept.
+        let strict = occlusion_test_manager(false);
+        let error = strict.tap_target(&uncovered, label).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ElementNotActionable);
     }
 }

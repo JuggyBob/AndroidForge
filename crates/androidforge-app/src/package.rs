@@ -602,9 +602,13 @@ impl AppManager {
         let status = find_value(&text, "Status:");
         let total_time_ms = find_value(&text, "TotalTime:")
             .and_then(|value| value.trim_end_matches("ms").parse::<u64>().ok());
-        let success = status.as_deref() == Some("ok")
-            || text.contains("Warning: Activity not started")
-            || text.contains("Starting: Intent");
+        let am_error = text.lines().any(|line| {
+            line.trim_start().starts_with("Error:") || line.contains("INSTRUMENTATION_FAILED")
+        });
+        let success = !am_error
+            && (status.as_deref() == Some("ok")
+                || text.contains("Warning: Activity not started")
+                || text.contains("Starting: Intent"));
         if !success {
             return Err(ForgeError::new(
                 ErrorCode::CommandFailed,
@@ -664,6 +668,17 @@ impl AppManager {
             )
             .await?;
         let text = output.combined_text();
+        if text.lines().any(|line| {
+            line.trim_start().starts_with("Error:")
+                || line.to_ascii_lowercase().contains("unable to resolve")
+        }) {
+            return Err(ForgeError::new(
+                ErrorCode::CommandFailed,
+                "am broadcast reported an error on device",
+            )
+            .with_context_string("output", truncate(text.trim(), 4000))
+            .device(serial.to_string()));
+        }
         Ok(IntentOutput {
             action: spec.action.clone(),
             package: spec.package.clone(),
@@ -695,6 +710,17 @@ impl AppManager {
             )
             .await?;
         let text = output.combined_text();
+        if text.lines().any(|line| {
+            line.trim_start().starts_with("Error:")
+                || line.to_ascii_lowercase().contains("unable to resolve")
+        }) {
+            return Err(ForgeError::new(
+                ErrorCode::CommandFailed,
+                "am service reported an error on device",
+            )
+            .with_context_string("output", truncate(text.trim(), 4000))
+            .device(serial.to_string()));
+        }
         Ok(IntentOutput {
             action: spec.action.clone(),
             package: spec.package.clone(),

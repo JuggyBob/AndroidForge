@@ -81,7 +81,9 @@ jobs:
         shell: pwsh
         run: |
           $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
-          Invoke-WebRequest 'https://jrsoftware.org/download.php/is.exe' -OutFile $installer
+          Invoke-WebRequest 'https://files.jrsoftware.org/is/6/innosetup-6.2.0.exe' -OutFile $installer
+          $sig = Get-AuthenticodeSignature $installer
+          if ($sig.Status -ne 'Valid') { throw "Inno Setup installer signature is not valid: $($sig.Status)" }
           & $installer /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup installer failed with $LASTEXITCODE" }
 
@@ -114,16 +116,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tools catalog failed" }
           if ($catalog.PSObject.Properties.Name -contains 'result') { $catalog = $catalog.result }
           $commands = @($catalog.commands).Count
-          if ($commands -ne 219) { throw "CLI catalog has $commands commands, expected 219" }
+          if ($commands -ne 230) { throw "CLI catalog has $commands commands, expected 230" }
 
           $tools = & $cli tools schema --format mcp --json | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw "tools schema failed" }
           if ($tools.PSObject.Properties.Name -contains 'result') { $tools = $tools.result }
           $toolCount = @($tools.tools).Count
-          if ($toolCount -ne 221) { throw "MCP schema has $toolCount tools, expected 221" }
+          if ($toolCount -ne 232) { throw "MCP schema has $toolCount tools, expected 232" }
 
           $schemas = @(Get-ChildItem crates/androidforge-schemas/schema -Filter *.json).Count
-          if ($schemas -ne 38) { throw "crates/androidforge-schemas/schema has $schemas JSON files, expected 38" }
+          if ($schemas -ne 41) { throw "crates/androidforge-schemas/schema has $schemas JSON files, expected 41" }
           Write-Host "Catalog drift check passed: $commands commands, $toolCount tools, $schemas schemas"
 
       - name: Package portable ZIP, installer and checksums
@@ -250,10 +252,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-schemas 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge-process
@@ -265,10 +267,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-process 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge-core
@@ -280,10 +282,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-core 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge-adb
@@ -295,10 +297,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-adb 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge-emulator
@@ -310,10 +312,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-emulator 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge-app
@@ -325,10 +327,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-app 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge-ui
@@ -340,10 +342,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-ui 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge-diagnostics
@@ -355,10 +357,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-diagnostics 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge-automation
@@ -370,10 +372,10 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge-automation 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]
       - name: Authenticate androidforge
@@ -385,9 +387,9 @@ jobs:
         run: |
           set -eo pipefail
           ok=0
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 6); do
             if cargo publish -p androidforge 2>&1 | tee /tmp/publish.log; then ok=1; break; fi
             if grep -qi "already exists" /tmp/publish.log; then ok=1; break; fi
-            sleep 30
+            sleep 20
           done
           [ "$ok" = 1 ]

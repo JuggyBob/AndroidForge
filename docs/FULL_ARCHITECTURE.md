@@ -192,6 +192,16 @@ Curated tools plus generated catalog leaves; `unsafe` (`adb`, `run exec`) and `l
 
 Aggregated from the BUGS/RISKS sections of all 15 area files, deduplicated (three duplicate cross-area findings merged: ref-token doc drift 07/08, notification redaction 09/10, shallow JUnit parsing 11/14). **152 distinct findings: 4 High, 46 Medium, 102 Low/Info.** `Class` preserves each source document's own wording: "Bug"/"Confirmed" = confirmed defect, "Risk" = risk/design limit, "Doc drift" = stale prose, "Finding" = source presented it in a BUGS/RISKS table without an explicit confirmed/risk split (docs 01 and 15). Docs 02, 03, 05 explicitly report **no confirmed bugs**; 07 and 08 report no failing-test functional bug; 09 findings are all confirmed from static source.
 
+> **1.1.1/1.2 status (historical register preserved).** The four Highs **H-1-H-4** below were
+> fixed in **v1.1.1** (see [v1.1.1 release notes](./release-notes/v1.1.1.md)). The **unreleased 1.2
+> pass (Milestones 1-7)** addresses the Medium findings in scope for those milestones - including
+> the two 1.1.1 deliberate non-changes, tap obscuration (`E_ELEMENT_OBSCURED`) and
+> `session status --watch` supervision - alongside durable background jobs, privacy-safe report
+> export, the desktop Timeline/Multi-device pages, and the remote ADB server (see the
+> [draft v1.2.0 release notes](./release-notes/v1.2.0.md)). This note does not re-audit every
+> Medium row below: the tables remain the historical record until each owning area file is
+> updated, and 1.2 is still draft - `Cargo.toml` remains at `1.1.1`.
+
 ### Inspect these first
 
 1. **H-1 / H-2 (doc 04)** — two confirmed High defects in the process/ADB boundary: silent restore success on failed `tar`, and device-controlled emulator classification bypassing physical consent.

@@ -184,7 +184,7 @@ pub async fn run_conformance(
                 options.capture_screen = true;
                 options.trace = trace;
                 options.package = config.package().map(str::to_string);
-                let result = crate::external::run_external(
+                match crate::external::run_external(
                     &app.adb,
                     app,
                     ui,
@@ -193,19 +193,31 @@ pub async fn run_conformance(
                     &config.paths.project_root,
                     &options,
                 )
-                .await?;
-                let flow_checks = script_checks(&run.dir, result.stdout_artifact.as_deref());
-                (
-                    result.exit_code,
-                    result.success,
-                    result.artifacts,
-                    result.warnings,
-                    flow_checks,
-                )
+                .await
+                {
+                    Ok(result) => {
+                        let flow_checks =
+                            script_checks(&run.dir, result.stdout_artifact.as_deref());
+                        (
+                            result.exit_code,
+                            result.success,
+                            result.artifacts,
+                            result.warnings,
+                            flow_checks,
+                        )
+                    }
+                    Err(error) => (
+                        None,
+                        false,
+                        error.body().artifacts.clone(),
+                        vec![format!("script flow failed: {}", error.message())],
+                        Vec::new(),
+                    ),
+                }
             }
             ConformanceFlow::Maestro { path, timeout_secs } => {
                 let flow_path = resolve_local_path(path, config);
-                let result = run_maestro(
+                match run_maestro(
                     config,
                     &app.adb,
                     session,
@@ -214,14 +226,23 @@ pub async fn run_conformance(
                     Duration::from_secs(timeout_secs.unwrap_or(900)),
                     trace,
                 )
-                .await?;
-                (
-                    result.exit_code,
-                    result.success,
-                    result.artifacts,
-                    result.warnings,
-                    Vec::new(),
-                )
+                .await
+                {
+                    Ok(result) => (
+                        result.exit_code,
+                        result.success,
+                        result.artifacts,
+                        result.warnings,
+                        Vec::new(),
+                    ),
+                    Err(error) => (
+                        None,
+                        false,
+                        error.body().artifacts.clone(),
+                        vec![format!("maestro flow failed: {}", error.message())],
+                        Vec::new(),
+                    ),
+                }
             }
             ConformanceFlow::Fixture { name } => {
                 let mut options = FixtureRunOptions::new(name.clone());
@@ -307,7 +328,11 @@ pub async fn run_conformance(
                 .to_string(),
         );
     }
-    let passed = flow_success && checks.iter().all(|check| check.passed);
+    let passed = if manifest.expect.status.is_some() {
+        checks.iter().all(|check| check.passed)
+    } else {
+        flow_success && checks.iter().all(|check| check.passed)
+    };
     let build = run.report.build.clone();
     let result = ConformanceResult {
         name: manifest.name.clone(),

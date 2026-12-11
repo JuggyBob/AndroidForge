@@ -886,7 +886,10 @@ pub async fn sample_launch_capture<S: LaunchFrameSource>(
                 };
                 break;
             }
-            Err(error) if error.code() == ErrorCode::CommandTimeout => {
+            Err(error)
+                if error.code() == ErrorCode::CommandTimeout
+                    || error.message().to_ascii_lowercase().contains("timed out") =>
+            {
                 warnings.push("a screencap sample timed out; ending the sample window".to_string());
                 status = LaunchCaptureStatus::Timeout;
                 break;

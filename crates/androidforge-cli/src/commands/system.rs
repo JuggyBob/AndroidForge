@@ -8,7 +8,7 @@ use androidforge_diagnostics::{
 use chrono::DateTime;
 
 use crate::cli::{
-    AlarmsCommand, AppOpsCommand, BatteryCommand, DozeCommand, JobWaitArgs, JobsCommand,
+    AlarmsCommand, AppOpsCommand, BatteryCommand, DeviceJobWaitArgs, DozeCommand, JobsCommand,
     NetworkCommand, NetworkMockCommand, NetworkProfileCommand, NetworkProxyCommand,
     NetworkReverseCommand, NotificationWaitArgs, NotificationsCommand, PermissionsCommand,
     StandbyCommand, TimeCommand, TimeSetArgs,
@@ -292,7 +292,7 @@ async fn wait_jobs(
     ctx: &CliContext,
     jobs: &Jobs,
     device: &androidforge_core::model::Device,
-    args: &JobWaitArgs,
+    args: &DeviceJobWaitArgs,
 ) -> Result<CommandSuccess> {
     let selector = androidforge_diagnostics::JobSelector {
         package: args.package.clone(),

@@ -222,7 +222,15 @@ fn shrink_value(value: &mut Value, brief: bool, max_text: usize) {
             }
         }
         Value::Object(object) => {
-            for (key, item) in object {
+            let mut truncated_keys: Vec<String> = Vec::new();
+            let keep = if brief { 3 } else { 6 };
+            for (key, item) in object.iter_mut() {
+                if !matches!(key.as_str(), "text" | "content_desc" | "hint" | "message")
+                    && let Some(items) = item.as_array()
+                    && items.len() > keep
+                {
+                    truncated_keys.push(key.clone());
+                }
                 if matches!(key.as_str(), "text" | "content_desc" | "hint" | "message") {
                     if let Some(text) = item.as_str() {
                         *item = Value::String(truncate(text, max_text));
@@ -230,6 +238,11 @@ fn shrink_value(value: &mut Value, brief: bool, max_text: usize) {
                 } else {
                     shrink_value(item, brief, max_text);
                 }
+            }
+            for key in truncated_keys {
+                object
+                    .entry(format!("{key}_truncated"))
+                    .or_insert_with(|| json!(true));
             }
         }
         _ => {}
@@ -553,6 +566,11 @@ fn project_result(command: &str, mut value: Value, plan: OutputPlan) -> Value {
         }
         "apk.inspect" | "apk.resolve" => {
             compact_apk(&mut value, plan);
+            value
+        }
+        "schema.show" => value,
+        "schema.list" => {
+            compact_schema_list(&mut value, plan);
             value
         }
         _ => {
@@ -1337,6 +1355,20 @@ fn compact_apk_resolve(value: &mut Value, plan: OutputPlan) {
     }
 }
 
+fn compact_schema_list(value: &mut Value, plan: OutputPlan) {
+    // Schema names are stable identifiers rather than bulk payloads. The
+    // generic compact limit (40 by default) must not silently omit the 41st
+    // registered schema; preserve the complete registry in both compact and
+    // brief output while still compacting any other nested result fields.
+    let schemas = value
+        .as_object_mut()
+        .and_then(|object| object.remove("schemas"));
+    generic_compact(value, plan);
+    if let (Some(schemas), Some(object)) = (schemas, value.as_object_mut()) {
+        object.insert("schemas".to_string(), schemas);
+    }
+}
+
 fn generic_compact(value: &mut Value, plan: OutputPlan) {
     let brief = plan.brief();
     let max_text = plan.limits.max_text_chars;
@@ -1391,7 +1423,25 @@ fn generic_compact_value(value: &mut Value, brief: bool, max_text: usize, limit:
                     }
                 }
             }
+            let mut truncated_keys: Vec<String> = Vec::new();
             for (key, item) in object.iter_mut() {
+                if !matches!(
+                    key.as_str(),
+                    "text"
+                        | "content_desc"
+                        | "hint"
+                        | "message"
+                        | "summary"
+                        | "reason"
+                        | "note"
+                        | "description"
+                        | "excerpt"
+                        | "cause"
+                ) && let Some(items) = item.as_array()
+                    && items.len() > limit
+                {
+                    truncated_keys.push(key.clone());
+                }
                 if matches!(
                     key.as_str(),
                     "text"
@@ -1411,6 +1461,11 @@ fn generic_compact_value(value: &mut Value, brief: bool, max_text: usize, limit:
                 } else {
                     generic_compact_value(item, brief, max_text, limit);
                 }
+            }
+            for key in truncated_keys {
+                object
+                    .entry(format!("{key}_truncated"))
+                    .or_insert_with(|| json!(true));
             }
         }
         Value::Array(items) => {
@@ -1808,6 +1863,21 @@ mod tests {
         assert_eq!(value["memory"]["total_pss_kb"], 57177);
         assert!(value["memory"].get("total_rss_kb").is_none());
         assert_eq!(value["cpu"]["total_percent"], 0.0);
+    }
+
+    #[test]
+    fn schema_list_compaction_preserves_complete_registry() {
+        let schemas = (0..41)
+            .map(|index| format!("schema-{index:02}.schema.json"))
+            .collect::<Vec<_>>();
+        let mut value = json!({ "schemas": schemas });
+        compact_schema_list(&mut value, plan(OutputProfile::Compact));
+        let projected = value["schemas"].as_array().expect("schemas array");
+        assert_eq!(projected.len(), 41);
+        assert_eq!(
+            projected.last().and_then(Value::as_str),
+            Some("schema-40.schema.json")
+        );
     }
 
     #[test]

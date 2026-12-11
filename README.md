@@ -6,11 +6,13 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Status: Stable](https://img.shields.io/badge/status-stable-green.svg)](#project-status)
 
-> **Stable `v1.1.1`.** AndroidForge is usable today for emulator-driven development and agent
+> **Stable `v1.2.0`.** AndroidForge is usable today for emulator-driven development and agent
 > workflows. Windows is the tested host; physical-device Maestro flows, instrumentation, snapshot
 > restore and root-only operations are not yet fully validated. Read [Project status](#project-status)
-> and the [v1.1.1 release notes](docs/release-notes/v1.1.1.md) before relying on it. The CLI is also
+> and the [v1.2.0 release notes](docs/release-notes/v1.2.0.md) before relying on it. The CLI is also
 > on crates.io: `cargo install androidforge`.
+> New in v1.2: durable jobs, session supervision, occlusion-aware UI actions, sanitized
+> evidence export, Desktop Timeline/Multi-device, and remote ADB runner support.
 
 AndroidForge is a local-first Rust toolkit: a single native CLI for automation plus an optional native
 desktop cockpit for humans. The CLI gives an AI coding agent a reliable way to acquire an Android
@@ -98,6 +100,32 @@ environment-validation state visible when they were captured. See
 ![Ownership](docs/screenshots/v1.0.0/04-ownership.png)
 
 ![Failure triage](docs/screenshots/v1.0.0/05-triage.png)
+
+## Version 1.2
+
+**Released as `v1.2.0`.** See the [v1.2.0 release notes](docs/release-notes/v1.2.0.md).
+
+- **Durable background jobs (M1):** `job start/list/status/cancel/logs/wait` for detached
+  `build`/`test`/`recording`/`logcat`/`command` work (distinct from the on-device
+  JobScheduler `jobs` command). Jobs persist a redacted-argv record and redacted logs, run
+  through a hidden detached worker, and reconcile stale/heartbeat-expired workers.
+- **Session watch / supervision (M2):** `session status --watch` streams bounded supervision
+  snapshots (NDJSON ticks with `--jsonl`) and can restart a dead AndroidForge-launched emulator
+  session within `--max-restarts`; it never acts on another owner's session without `--force`.
+- **Occlusion-aware taps (M3):** `ui tap`/`long-press` fail closed with `E_ELEMENT_OBSCURED`
+  when a later visible element covers the resolved target's tap centre. `--allow-non-clickable`
+  does not bypass occlusion; the error names the covering element to target instead.
+- **Report export sanitisation (M4):** `report export <run>` (and `report bundle --sanitize`)
+  writes a privacy-safe directory/ZIP copy: forced secret redaction, host-path rewriting and
+  device-serial redaction unless `--keep-serials`, refusing to write while a suspected secret
+  remains. Log/hierarchy/screenshot artifacts are opt-in includes.
+- **Desktop Timeline and Multi-device (M5-M6):** the cockpit gains a Timeline page aggregating a
+  run's steps, events, screenshots, hierarchies, logcat and scenario iterations, and a
+  Multi-device wall for comparing devices/runs side by side.
+- **Remote ADB runner (M7):** `--adb-host`/`--adb-port` (or `ANDROIDFORGE_ADB_HOST`/
+  `ANDROIDFORGE_ADB_PORT`) plus `devices remote status/connect/disconnect/list` and a doctor
+  `remote_adb` probe target a loopback/LAN ADB server; wildcards and public hosts are rejected
+  and local ADB behaviour is unchanged when no remote server is configured.
 
 ## What is new in v1.1.1
 
@@ -449,6 +477,11 @@ See [SECURITY.md](SECURITY.md) for the full threat model.
 
 ## Project status
 
+**`v1.2.0` released.** The M1-M7 items under [Version 1.2](#version-12) are released with the
+full-workspace gate green (fmt, strict Clippy, 858 tests; delegated
+`opencode/muse-ember-1.1-free#max` verification campaigns). Measured surface: 230 catalog
+commands, 232 MCP tools, 41/41 schemas. See the [v1.2.0 release notes](docs/release-notes/v1.2.0.md).
+
 **`v1.1.1` - correctness and safety fix pass, release gate complete for the supported scope.**
 The full-workspace gate passed again for 1.1.1: fmt clean, strict workspace clippy clean,
 `cargo test --locked --workspace` green across all suites, and `cargo deny check advisories bans
@@ -610,6 +643,7 @@ that was not exercised is not claimed as verified.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — crates, data flow, locking, process and report model
 - [desktop/README.md](desktop/README.md) - building and testing the native desktop cockpit
 - [docs/screenshots/v1.0.0/README.md](docs/screenshots/v1.0.0/README.md) - v1.0.0 desktop UI gallery (five captures; Setup/Overview show the environment-validation state)
+- [docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md) - DRAFT/unreleased v1.2.0 notes (Milestones 1-7)
 - [docs/release-notes/v1.1.1.md](docs/release-notes/v1.1.1.md) - v1.1.1 correctness/safety fix pass, crates.io publication
 - [docs/release-notes/v1.1.0.md](docs/release-notes/v1.1.0.md) - v1.1.0 verification primitives, safety and additive surface
 - [docs/release-notes/v1.0.0.md](docs/release-notes/v1.0.0.md) - v1.0.0 first stable release, breaking changes and validation checklist

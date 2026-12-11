@@ -852,10 +852,25 @@ impl RunContext {
 
     pub fn finalize_with_reason(
         &mut self,
-        status: RunStatus,
-        exit_code: i32,
+        mut status: RunStatus,
+        mut exit_code: i32,
         reason: &str,
     ) -> Result<()> {
+        // Terminal guard: a finalized run must never be flipped by a late stop/finalize call (M5).
+        if self.report.status != RunStatus::Running && self.report.ended_at.is_some() {
+            return Ok(());
+        }
+        if status == RunStatus::Passed
+            && (self.report.failure.is_some()
+                || self
+                    .report
+                    .steps
+                    .iter()
+                    .any(|step| step.status == StepStatus::Failed))
+        {
+            status = RunStatus::Partial;
+            exit_code = ErrorCode::PartialFailure.exit_code();
+        }
         for step in &mut self.report.steps {
             if step.status == StepStatus::Running {
                 step.status = StepStatus::Failed;
@@ -896,6 +911,19 @@ impl RunContext {
     }
 
     pub fn finalize_pass(&mut self) -> Result<()> {
+        if self.report.failure.is_some()
+            || self
+                .report
+                .steps
+                .iter()
+                .any(|step| step.status == StepStatus::Failed)
+        {
+            return self.finalize_with_reason(
+                RunStatus::Partial,
+                ErrorCode::PartialFailure.exit_code(),
+                "run contains failed steps; cannot finalize as passed",
+            );
+        }
         if self
             .report
             .steps

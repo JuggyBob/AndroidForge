@@ -990,9 +990,11 @@ pub fn plan_fixture_state(
         .prefs
         .as_ref()
         .map(|prefs| -> Result<PlannedFixturePrefs> {
+            let expanded = prefs.values.iter().map(|(k, v)| Ok((k.clone(), resolve_template(v, vars, project_root)?))).collect::<Result<BTreeMap<_, _>>>()?;
+            if expanded.values().any(|v| v.contains(['\n', '\r', '\0'])) { return Err(ForgeError::invalid_argument("fixture prefs values must not contain line breaks or NUL after template expansion")); }
             Ok(PlannedFixturePrefs {
                 path: resolve_state_path(&prefs.path, vars, project_root)?,
-                contents: serialize_fixture_prefs(&prefs.values),
+                contents: serialize_fixture_prefs(&expanded),
             })
         })
         .transpose()?;
@@ -1154,7 +1156,7 @@ async fn state_debuggable(execution: &FixtureStateExecution<'_>) -> Result<bool>
 
 /// Apply declarative state. Requires explicit data-mutation consent and a
 /// debuggable application; never parses DataStore protobuf itself.
-pub async fn apply_fixture_state(
+async fn apply_fixture_state_inner(
     execution: &FixtureStateExecution<'_>,
     plan: &FixtureStatePlan,
     allow_data_mutation: bool,
@@ -1363,6 +1365,23 @@ pub async fn apply_fixture_state(
     })
 }
 
+/// Apply with best-effort rollback: any partial push is reset on failure (M3).
+pub async fn apply_fixture_state(
+    execution: &FixtureStateExecution<'_>,
+    plan: &FixtureStatePlan,
+    allow_data_mutation: bool,
+    run: &mut RunContext,
+    index: usize,
+) -> Result<FixtureStateOutcome> {
+    match apply_fixture_state_inner(execution, plan, allow_data_mutation, run, index).await {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            let _ = reset_fixture_state(execution, plan, allow_data_mutation, run, index).await;
+            Err(error)
+        }
+    }
+}
+
 /// Remove only the app-private files declared by the fixture state plan.
 pub async fn reset_fixture_state(
     execution: &FixtureStateExecution<'_>,
@@ -1374,9 +1393,10 @@ pub async fn reset_fixture_state(
     require_fixture_data_mutation(allow_data_mutation)?;
     let debuggable = state_debuggable(execution).await?;
     let mut removed = Vec::new();
+    let mut reset_errors = Vec::new();
     for args in fixture_state_reset_commands(plan, execution.package) {
         let path = args.last().cloned().unwrap_or_default();
-        execution
+        match execution
             .app
             .adb
             .shell_args(
@@ -1385,8 +1405,24 @@ pub async fn reset_fixture_state(
                 Some(execution.timeout),
                 Some(1024 * 1024),
             )
-            .await?;
-        removed.push(path);
+            .await
+        {
+            Ok(_) => removed.push(path),
+            Err(error) => reset_errors.push(format!("{path}: {}", error.message())),
+        }
+    }
+    if !reset_errors.is_empty() {
+        return Err(ForgeError::new(
+            ErrorCode::FixtureFailed,
+            format!(
+                "fixture state reset failed for: {}",
+                reset_errors.join("; ")
+            ),
+        )
+        .with_context(
+            "errors",
+            serde_json::to_value(&reset_errors).unwrap_or_default(),
+        ));
     }
     run.write_text_artifact(
         &format!("logs/fixture-{:03}-state-reset.json", index + 1),
@@ -1444,7 +1480,7 @@ pub async fn run_fixture_with_data_policy(
                 || step
                     .phase
                     .map(|phase| options.phases.contains(&phase))
-                    .unwrap_or(true)
+                    .unwrap_or(false)
         })
         .collect::<Vec<_>>();
 
@@ -1482,6 +1518,7 @@ pub async fn run_fixture_with_data_policy(
     let mut warnings = Vec::new();
     let mut partial = false;
 
+    let mut stop_after_cleanup = false;
     for (index, step) in selected {
         let name = step
             .name
@@ -1490,6 +1527,24 @@ pub async fn run_fixture_with_data_policy(
         let phase = step.phase;
         let command = describe_action(&step.action);
         let run_step = run.start_step(format!("fixture:{}", name), command.clone())?;
+        if stop_after_cleanup {
+            run.finish_step_skipped(
+                run_step,
+                "skipped: cleanup already ran after an earlier failure (on_failure=cleanup)",
+            )?;
+            outcomes.push(FixtureStepOutcome {
+                index,
+                name,
+                phase,
+                action: step.action.kind().to_string(),
+                status: StepStatus::Skipped,
+                attempts: 0,
+                duration_ms: 0,
+                error: None,
+                artifacts: Vec::new(),
+            });
+            continue;
+        }
         if options.dry_run {
             run.finish_step_skipped(run_step, "dry run")?;
             outcomes.push(FixtureStepOutcome {
@@ -1629,6 +1684,7 @@ pub async fn run_fixture_with_data_policy(
                         &mut warnings,
                     )
                     .await;
+                    stop_after_cleanup = true;
                 }
                 OnFailure::Stop => {
                     return Err(error

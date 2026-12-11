@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "androidforge-adb",
  "androidforge-app",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge-adb"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "androidforge-core",
  "androidforge-process",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge-app"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "androidforge-adb",
  "androidforge-core",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge-automation"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "androidforge-adb",
  "androidforge-app",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "androidforge-process",
  "chrono",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge-desktop"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge-diagnostics"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "androidforge-adb",
  "androidforge-app",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge-emulator"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "androidforge-adb",
  "androidforge-core",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "androidforge-process"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
@@ -365,15 +365,15 @@ dependencies = [
 
 [[package]]
 name = "androidforge-schemas"
-version = "1.1.1"
+version = "1.2.0"
 
 [[package]]
 name = "androidforge-test-support"
-version = "1.1.1"
+version = "1.2.0"
 
 [[package]]
 name = "androidforge-ui"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "androidforge-adb",
  "androidforge-core",

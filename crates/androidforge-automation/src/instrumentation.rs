@@ -93,6 +93,16 @@ fn parse_instrumentation_counts(text: &str) -> InstrumentationCounts {
 /// extras are ignored by some runner versions, silently running the whole
 /// class.
 fn instrumentation_extras_args(extras: &[(String, String)]) -> Vec<String> {
+    // Last-wins dedupe for every key so duplicate class extras cannot emit conflicting filters (M19).
+    let mut deduped: Vec<(String, String)> = Vec::new();
+    for (key, value) in extras {
+        if let Some(existing) = deduped.iter_mut().find(|(k, _)| k == key) {
+            existing.1 = value.clone();
+        } else {
+            deduped.push((key.clone(), value.clone()));
+        }
+    }
+    let extras = &deduped;
     let class = extras
         .iter()
         .find(|(key, _)| key == "class")
@@ -196,8 +206,16 @@ pub async fn run_instrumentation(
         || lower.contains("process crashed")
         || lower.contains("instrumentation failed");
     let counts = parse_instrumentation_counts(&text);
-    let success =
-        output.success && !output.timed_out && !failed && counts.failed == 0 && counts.errors == 0;
+    let executed = counts.passed + counts.failed + counts.errors + counts.skipped;
+    let complete = counts
+        .numtests
+        .is_some_and(|expected| expected > 0 && executed == expected);
+    let success = complete
+        && output.success
+        && !output.timed_out
+        && !failed
+        && counts.failed == 0
+        && counts.errors == 0;
     let result = InstrumentationResult {
         success,
         package: package.to_string(),

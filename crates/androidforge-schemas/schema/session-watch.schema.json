@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://androidforge.local/schema/session-watch.schema.json",
+  "title": "AndroidForge session status --watch result",
+  "type": "object",
+  "required": ["session_id", "watch", "ticks", "tick_count"],
+  "properties": {
+    "session_id": { "type": "string" },
+    "watch": { "const": true },
+    "interval_seconds": { "type": "integer" },
+    "timeout_seconds": { "type": "integer" },
+    "auto_restart": { "type": "boolean" },
+    "max_restarts": { "type": "integer" },
+    "restart_count": { "type": "integer" },
+    "restart_notes": { "type": "array", "items": { "type": "string" } },
+    "tick_count": { "type": "integer" },
+    "ticks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/snapshot" }
+    },
+    "final_snapshot": { "$ref": "#/$defs/snapshot" },
+    "last_decision": { "$ref": "#/$defs/decision" }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "snapshot": {
+      "type": "object",
+      "required": ["session_id", "owner", "kind", "state", "alive", "heartbeat_age_seconds", "stale", "lease_expired", "operation_active", "restart_count", "checked_at"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "owner": { "type": "string" },
+        "kind": { "enum": ["emulator", "attached"] },
+        "state": { "enum": ["starting", "ready", "stopping", "released", "failed", "abandoned"] },
+        "serial": { "type": "string" },
+        "alive": { "type": "boolean" },
+        "device_reachable": { "type": "boolean" },
+        "emulator_pid": { "type": "integer" },
+        "emulator_process_alive": { "type": "boolean" },
+        "heartbeat_age_seconds": { "type": "integer" },
+        "stale": { "type": "boolean" },
+        "lease_expired": { "type": "boolean" },
+        "operation_active": { "type": "boolean" },
+        "restart_count": { "type": "integer" },
+        "emulator_log_tail": { "type": "string" },
+        "emulator_stderr_tail": { "type": "string" },
+        "notes": { "type": "array", "items": { "type": "string" } },
+        "checked_at": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "decision": {
+      "type": "object",
+      "required": ["action", "reason", "restart_count", "max_restarts"],
+      "properties": {
+        "action": { "enum": ["none", "restart", "refuse"] },
+        "reason": { "type": "string" },
+        "restart_count": { "type": "integer" },
+        "max_restarts": { "type": "integer" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
