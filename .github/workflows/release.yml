@@ -80,12 +80,12 @@ jobs:
       - name: Install Inno Setup
         shell: pwsh
         run: |
-          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
-          Invoke-WebRequest 'https://files.jrsoftware.org/is/6/innosetup-6.2.0.exe' -OutFile $installer
-          $sig = Get-AuthenticodeSignature $installer
-          if ($sig.Status -ne 'Valid') { throw "Inno Setup installer signature is not valid: $($sig.Status)" }
-          & $installer /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installer failed with $LASTEXITCODE" }
+          # jrsoftware.org no longer serves the installer at the historic
+          # files.jrsoftware.org/is/<n>/innosetup-<ver>.exe paths (404 in
+          # 2026-12); winget installs JRSoftware.InnoSetup from the
+          # hash-pinned Microsoft winget manifest instead.
+          winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements
+          if ($LASTEXITCODE -ne 0) { throw "winget install JRSoftware.InnoSetup failed with $LASTEXITCODE" }
 
       - name: Build and verify
         shell: pwsh
