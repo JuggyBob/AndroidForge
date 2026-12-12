@@ -349,7 +349,9 @@ fn mcp_tool_catalog_advertises_physical_flags_only_on_ui_input_tools() {
     let tools = value["result"]["tools"].as_array().expect("tools");
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or_default();
-        if name.starts_with("androidforge_ui_") { continue; }
+        if name.starts_with("androidforge_ui_") {
+            continue;
+        }
         let properties = &tool["inputSchema"]["properties"];
         for flag in [
             "allow_physical_mutation",
@@ -359,7 +361,10 @@ fn mcp_tool_catalog_advertises_physical_flags_only_on_ui_input_tools() {
             "allow_physical_install",
             "allow_physical_input",
         ] {
-            assert!(properties.get(flag).is_none(), "{name} advertises {flag}: {tool:#}");
+            assert!(
+                properties.get(flag).is_none(),
+                "{name} advertises {flag}: {tool:#}"
+            );
         }
     }
 }
