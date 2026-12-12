@@ -531,7 +531,11 @@ impl Session {
                             ),
                         )
                         .with_suggestion(format!(
-                            "Use `--session {}` if you are the owner.",
+                            "Use `--session {}` only with its owning project; a session bound to another project will reject this one.",
+                            existing_session.id
+                        ))
+                        .with_suggestion(format!(
+                            "Take over for this project with `androidforge session claim --serial {serial}` (explicitly releases the existing session), or release it first with `androidforge session release --session {}`.",
                             existing_session.id
                         ))
                         .with_suggestion("Run `androidforge session list` to inspect ownership.")
@@ -723,6 +727,23 @@ pub struct SessionGcReport {
     pub dry_run: bool,
 }
 
+/// Emulator PID recorded by the emulator manager at spawn time, before the
+/// session record could be updated. Lets gc/doctor reclaim an emulator left
+/// behind by an interrupted session_start (#28).
+pub fn emulator_pid_from_pidfile(paths: &ForgePaths, session_id: &str) -> Option<u32> {
+    let pid_path = paths
+        .sessions_dir()
+        .join(session_id)
+        .join("logs")
+        .join("emulator.pid");
+    std::fs::read_to_string(pid_path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)
+}
+
 pub fn list_sessions(paths: &ForgePaths) -> Result<Vec<SessionListEntry>> {
     let dir = paths.sessions_dir();
     if !dir.is_dir() {
@@ -747,7 +768,11 @@ pub fn list_sessions(paths: &ForgePaths) -> Result<Vec<SessionListEntry>> {
             continue;
         }
         if let Ok(session) = read_json::<Session>(&session_path) {
-            sessions.push(SessionListEntry::from(&session));
+            let mut entry = SessionListEntry::from(&session);
+            if entry.emulator_pid.is_none() {
+                entry.emulator_pid = emulator_pid_from_pidfile(paths, &session.id);
+            }
+            sessions.push(entry);
         }
     }
     sessions.sort_by(|left, right| right.created_at.cmp(&left.created_at));
@@ -833,6 +858,7 @@ pub fn gc_sessions(
                     });
                     let emulator_alive = session
                         .emulator_pid
+                        .or_else(|| emulator_pid_from_pidfile(paths, &session.id))
                         .is_some_and(androidforge_process::process_exists);
                     if operation_alive || (emulator_alive && !stop_live_emulators) {
                         continue;

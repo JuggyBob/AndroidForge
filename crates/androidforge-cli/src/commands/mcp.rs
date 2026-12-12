@@ -683,6 +683,10 @@ pub fn tool_definitions() -> Vec<Value> {
                 "timeout": {"type": "string"},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
+                "allow_physical_input": {"type": "boolean", "description": "Explicit physical-device input confirmation (--allow-physical-input). Required to tap on a physical device."},
+                "allow_physical_mutation": {"type": "boolean", "description": "Explicit physical-device mutation confirmation (--allow-physical-mutation)."},
+                "failure_profile": {"type": "string", "enum": ["compact", "full"]},
+                "no_failure_capture": {"type": "boolean"},
             }),
         ),
     ));
@@ -697,6 +701,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 "focus_first": {"type": "boolean", "description": "Tap the selector target first so it gains focus before typing."},
                 "clear": {"type": "boolean"},
                 "hide_keyboard": {"type": "boolean"},
+                "allow_physical_input": {"type": "boolean", "description": "Explicit physical-device input confirmation (--allow-physical-input)."},
+                "allow_physical_data": {"type": "boolean", "description": "Explicit physical-device data confirmation (--allow-physical-data)."},
+                "allow_physical_mutation": {"type": "boolean", "description": "Explicit physical-device mutation confirmation (--allow-physical-mutation)."},
+                "failure_profile": {"type": "string", "enum": ["compact", "full"]},
+                "no_failure_capture": {"type": "boolean"},
             }),
         ),
     ));
@@ -807,6 +816,10 @@ pub fn tool_definitions() -> Vec<Value> {
                 "hold_before_ms": {"type": "integer", "minimum": 0},
                 "hold_after_ms": {"type": "integer", "minimum": 0},
                 "capture_mid": {"type": "string"},
+                "allow_physical_input": {"type": "boolean", "description": "Explicit physical-device input confirmation (--allow-physical-input)."},
+                "allow_physical_mutation": {"type": "boolean", "description": "Explicit physical-device mutation confirmation (--allow-physical-mutation)."},
+                "failure_profile": {"type": "string", "enum": ["compact", "full"]},
+                "no_failure_capture": {"type": "boolean"},
             }),
             &["session"],
         ),
@@ -1099,7 +1112,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "mime_type": {"type": "string"},
                 "categories": {"type": "array", "items": {"type": "string"}},
                 "extras": {"type": "array", "items": {"type": "string"}, "description": "key:type:value, type is s, i, l, f, z, esa or eia."},
-                "flags": {"type": "array", "items": {"type": "string"}},
+                "flags": {"type": "array", "items": {"type": "string"}, "description": "am -f intent flags: integer bitmask values (decimal or 0x hex, e.g. 0x10000000) or symbolic names such as FLAG_ACTIVITY_NEW_TASK, FLAG_ACTIVITY_CLEAR_TOP, FLAG_ACTIVITY_SINGLE_TOP (unknown names are rejected)."},
                 "wait": {"type": "boolean"},
                 "force_stop": {"type": "boolean"},
                 "no_wake": {"type": "boolean"},
@@ -1120,7 +1133,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "mime_type": {"type": "string"},
                 "categories": {"type": "array", "items": {"type": "string"}},
                 "extras": {"type": "array", "items": {"type": "string"}},
-                "flags": {"type": "array", "items": {"type": "string"}},
+                "flags": {"type": "array", "items": {"type": "string"}, "description": "am -f intent flags: integer bitmask values (decimal or 0x hex, e.g. 0x10000000) or symbolic names such as FLAG_ACTIVITY_NEW_TASK, FLAG_ACTIVITY_CLEAR_TOP, FLAG_ACTIVITY_SINGLE_TOP (unknown names are rejected)."},
                 "receiver_permission": {"type": "string"},
                 "asynchronous": {"type": "boolean"},
                 "timeout": {"type": "string"},
@@ -1417,6 +1430,8 @@ fn is_stripped_global(key: &str) -> bool {
             | "dry_run"
             | "adb_host"
             | "adb_port"
+            | "failure_profile"
+            | "no_failure_capture"
     )
 }
 
@@ -1435,6 +1450,20 @@ fn generated_tool(command: &crate::commands::catalog::CatalogCommand) -> Value {
     properties.insert("run".to_string(), json!({"type": "string"}));
     properties.insert("adb_host".to_string(), json!({"type": "string"}));
     properties.insert("adb_port".to_string(), json!({"type": "string"}));
+    if command.safety != "read-only" && command.path.starts_with("ui ") {
+        for flag in [
+            "allow_physical_mutation",
+            "allow_physical_app_control",
+            "allow_physical_data",
+            "allow_physical_network",
+            "allow_physical_install",
+            "allow_physical_input",
+        ] {
+            properties.insert(flag.to_string(), json!({"type": "boolean", "description": "Explicit per-call physical-device confirmation (maps to the matching CLI --allow-physical-* flag). Default false; never inferred."}));
+        }
+    }
+    properties.insert("failure_profile".to_string(), json!({"type": "string", "enum": ["compact", "full"], "description": "Failure-evidence profile on error (maps to --failure-profile)."}));
+    properties.insert("no_failure_capture".to_string(), json!({"type": "boolean", "description": "Skip failure-evidence capture on error (maps to --no-failure-capture)."}));
     if command.safety != "read-only" {
         properties.insert(
             "confirm".to_string(),
@@ -2084,6 +2113,34 @@ fn push_global(argv: &mut Vec<String>, arguments: &Value) {
             argv.push(port_text);
         }
     }
+    // Failure-capture controls are safe to forward for every tool (#24).
+    // Physical-device flags are deliberately NOT forwarded here: they are
+    // scoped to explicit UI-input surfaces via push_physical_globals (#17).
+    if let Some(profile) = arg_str(arguments, "failure_profile") {
+        argv.push("--failure-profile".to_string());
+        argv.push(profile);
+    }
+    if arg_bool(arguments, "no_failure_capture") {
+        argv.push("--no-failure-capture".to_string());
+    }
+}
+
+/// Forward explicit per-call physical-device confirmations. Called only by
+/// UI-input surfaces (curated tap/text/drag and generated mutating tools),
+/// never by app/scenario/fixture tools whose consent gates stay separate (#17).
+fn push_physical_globals(argv: &mut Vec<String>, arguments: &Value) {
+    for (key, flag) in [
+        ("allow_physical_mutation", "--allow-physical-mutation"),
+        ("allow_physical_app_control", "--allow-physical-app-control"),
+        ("allow_physical_data", "--allow-physical-data"),
+        ("allow_physical_network", "--allow-physical-network"),
+        ("allow_physical_install", "--allow-physical-install"),
+        ("allow_physical_input", "--allow-physical-input"),
+    ] {
+        if arg_bool(arguments, key) {
+            argv.push(flag.to_string());
+        }
+    }
 }
 
 fn push_selector(argv: &mut Vec<String>, arguments: &Value) {
@@ -2289,6 +2346,7 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
         "androidforge_ui_tap" => {
             argv.extend(["ui".to_string(), "tap".to_string(), "--json".to_string()]);
             push_global(&mut argv, arguments);
+            push_physical_globals(&mut argv, arguments);
             push_selector(&mut argv, arguments);
             for (key, flag) in [
                 ("wait_for_text", "--wait-for-text"),
@@ -2330,6 +2388,7 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
                 "--json".to_string(),
             ]);
             push_global(&mut argv, arguments);
+            push_physical_globals(&mut argv, arguments);
             push_selector_inner(&mut argv, arguments, has_value_field);
             if arg_bool(arguments, "focus_first") {
                 argv.push("--focus-first".to_string());
@@ -2696,6 +2755,7 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
         "androidforge_ui_drag" => {
             argv.extend(["ui".to_string(), "drag".to_string(), "--json".to_string()]);
             push_global(&mut argv, arguments);
+            push_physical_globals(&mut argv, arguments);
             for (key, flag) in [
                 ("from_x", "--from-x"),
                 ("from_y", "--from-y"),
@@ -3446,6 +3506,9 @@ fn append_generated_argv(
 ) -> std::result::Result<(), String> {
     argv.extend(command.path.split_whitespace().map(str::to_string));
     push_global(argv, arguments);
+    if command.path.starts_with("ui ") {
+        push_physical_globals(argv, arguments);
+    }
     if !serial_is_array(command)
         && let Some(serial) = arg_str(arguments, "serial")
     {
@@ -4105,13 +4168,43 @@ mod tests {
             "allow_physical_install",
             "allow_physical_input",
         ];
+        // Physical flags may be advertised only on UI-input surfaces (curated
+        // tap/text/drag and generated non-read-only tools); app/scenario/
+        // fixture tools keep their separate consent gates (#17).
         for tool in tool_definitions() {
             let name = tool["name"].as_str().unwrap_or_default();
+            let ui_input_surface = name.starts_with("androidforge_ui_");
+            if ui_input_surface {
+                continue;
+            }
             let properties = &tool["inputSchema"]["properties"];
             for key in physical_keys {
                 assert!(properties.get(key).is_none(), "{name} advertises {key}");
             }
         }
+        // Generated non-read-only tools advertise the flags; forwarding
+        // happens only for explicit true values (checked on ui_tap below)
+        // and never on tools that do not call push_physical_globals.
+        let tap_with_flag = tool_argv(
+            "androidforge_ui_tap",
+            &json!({"text": "Save", "session": "ses-1", "allow_physical_input": true}),
+        )
+        .expect("tap argv");
+        assert!(
+            tap_with_flag.contains(&"--allow-physical-input".to_string()),
+            "{tap_with_flag:?}"
+        );
+        let tap_without_flag = tool_argv(
+            "androidforge_ui_tap",
+            &json!({"text": "Save", "session": "ses-1"}),
+        )
+        .expect("tap argv");
+        assert!(
+            !tap_without_flag
+                .iter()
+                .any(|a| a.starts_with("--allow-physical")),
+            "{tap_without_flag:?}"
+        );
 
         let mut arguments = json!({
             "package": "com.example",
@@ -4131,7 +4224,6 @@ mod tests {
             "androidforge_app_force_stop",
             "androidforge_app_uninstall",
             "androidforge_app_data_import",
-            "androidforge_ui_tap",
             "androidforge_network_proxy_set",
             "androidforge_fixture_run",
             "androidforge_diagnostics_performance",

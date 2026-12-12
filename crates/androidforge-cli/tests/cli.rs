@@ -566,13 +566,21 @@ fn context_returns_partial_structured_result_without_a_session() {
     assert_eq!(json["result"]["screen"]["available"], false);
     let actions = json["result"]["next_actions"].as_array().unwrap();
     assert!(!actions.is_empty());
-    assert!(actions.iter().any(|action| {
+    // The configured default AVD is suggested only when it exists on this
+    // machine; when the known AVD list proves it absent, the brief must say
+    // so instead of emitting a doomed ensure command (#19).
+    let suggested = actions.iter().any(|action| {
         action["command"]["argv"]
             .as_array()
             .unwrap()
             .iter()
             .any(|arg| arg == "Test_AVD")
-    }));
+    });
+    let proven_absent = json["result"]["project"]["preferred_avd_exists"] == false;
+    assert!(suggested || proven_absent, "actions: {actions:#?}");
+    if proven_absent {
+        assert!(!suggested, "doomed AVD must not be suggested: {actions:#?}");
+    }
     for action in actions {
         for arg in action["command"]["argv"].as_array().unwrap() {
             let arg = arg.as_str().unwrap();

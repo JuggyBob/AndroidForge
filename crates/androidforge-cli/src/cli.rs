@@ -1278,7 +1278,7 @@ pub struct AppLaunchArgs {
     /// Typed extra in key:type:value form; type is s, i, l, f, z, esa or eia.
     #[arg(long = "extra")]
     pub extra: Vec<String>,
-    /// Intent flag, for example 0x10000000.
+    /// Intent flag for `am -f`: integer bitmask (decimal or 0x hex, e.g. 0x10000000) or a symbolic name such as FLAG_ACTIVITY_NEW_TASK.
     #[arg(long)]
     pub flag: Vec<String>,
     #[arg(long)]

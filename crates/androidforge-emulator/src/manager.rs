@@ -279,6 +279,10 @@ impl EmulatorManager {
             .hide_window(headless)
             .trace(self.trace);
         let child = spawn_detached(&spec)?;
+        // Persist the PID immediately: if the owning CLI/MCP call is killed
+        // during boot wait, session gc/doctor can still find and reap this
+        // emulator via sessions/<id>/logs/emulator.pid (#28).
+        let _ = std::fs::write(log_dir.join("emulator.pid"), format!("{}\n", child.pid));
         let started = Instant::now();
         let mut last_device = None;
         let mut last_error = None;

@@ -1224,6 +1224,13 @@ async fn collect_observation_scoped(
     if actionable_truncated {
         actionable.truncate(24);
     }
+    // Prioritize context nodes tappable via a clickable ancestor (e.g. dock
+    // labels) so they survive the cap instead of being cut by preorder (#23).
+    let (via_nodes, other_nodes): (Vec<_>, Vec<_>) = context
+        .into_iter()
+        .partition(|node| node.actionable_via.is_some());
+    let mut context = via_nodes;
+    context.extend(other_nodes);
     let context_truncated = !include_all_nodes && context_total > 16;
     if context_truncated {
         context.truncate(16);

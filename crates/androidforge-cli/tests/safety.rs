@@ -331,7 +331,7 @@ fn scoped_physical_flags_are_global_and_accepted() {
 }
 
 #[test]
-fn mcp_tool_catalog_never_advertises_physical_capability_flags() {
+fn mcp_tool_catalog_advertises_physical_flags_only_on_ui_input_tools() {
     let temp = temp_project();
     let home = temp.path().join("home");
     fs::create_dir_all(&home).expect("home");
@@ -344,19 +344,23 @@ fn mcp_tool_catalog_never_advertises_physical_capability_flags() {
         panic!("parse tools schema: {error}\nstdout: {stdout}\nstderr: {stderr}")
     });
     assert_eq!(value["status"], "success", "{value:#}");
-    let serialized = serde_json::to_string(&value).expect("serialize");
-    for flag in [
-        "allow_physical_mutation",
-        "allow_physical_app_control",
-        "allow_physical_data",
-        "allow_physical_network",
-        "allow_physical_install",
-        "allow_physical_input",
-    ] {
-        assert!(
-            !serialized.contains(flag),
-            "MCP tool catalog advertises {flag}: {serialized}"
-        );
+    // Physical-device flags are exposed only as explicit per-call booleans on
+    // UI-input tools (#17); every other tool must not advertise them.
+    let tools = value["result"]["tools"].as_array().expect("tools");
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if name.starts_with("androidforge_ui_") { continue; }
+        let properties = &tool["inputSchema"]["properties"];
+        for flag in [
+            "allow_physical_mutation",
+            "allow_physical_app_control",
+            "allow_physical_data",
+            "allow_physical_network",
+            "allow_physical_install",
+            "allow_physical_input",
+        ] {
+            assert!(properties.get(flag).is_none(), "{name} advertises {flag}: {tool:#}");
+        }
     }
 }
 

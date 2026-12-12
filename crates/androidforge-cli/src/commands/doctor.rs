@@ -55,6 +55,9 @@ struct DoctorReport {
     tools: Vec<androidforge_core::model::ToolInfo>,
     avds: Vec<String>,
     sessions: Vec<androidforge_core::session::SessionListEntry>,
+    /// Aggregate counts by state for ALL sessions (active view is capped) (#20).
+    sessions_summary: serde_json::Value,
+    sessions_truncated: bool,
 }
 
 pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
@@ -333,6 +336,32 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
         detail: disk_detail,
         path: Some(config.artifact_dir.to_string_lossy().into_owned()),
     });
+    // Cap the inline sessions payload: all active + 10 most recent tombstones,
+    // with aggregate counts for the full history (#20).
+    let mut sessions_by_state: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for entry in &sessions {
+        *sessions_by_state
+            .entry(format!("{:?}", entry.state).to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    let mut terminal_sessions: Vec<_> = sessions
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                androidforge_core::session::SessionState::Released
+                    | androidforge_core::session::SessionState::Failed
+                    | androidforge_core::session::SessionState::Abandoned
+            )
+        })
+        .cloned()
+        .collect();
+    terminal_sessions.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
+    let sessions_truncated = terminal_sessions.len() > 10;
+    let mut capped_sessions: Vec<_> = active_sessions.iter().map(|s| (*s).clone()).collect();
+    capped_sessions.extend(terminal_sessions.into_iter().take(10));
+    let sessions_summary = serde_json::json!({"total": sessions.len(), "by_state": sessions_by_state, "active": active_sessions.len(), "tombstones": tombstones, "inline_cap_terminal": 10, "truncated": sessions_truncated});
     let status = if checks.iter().any(|check| check.status == "error") {
         "error"
     } else if checks.iter().any(|check| check.status == "warn") {
@@ -363,7 +392,9 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
         checks: check_views,
         tools,
         avds,
-        sessions,
+        sessions: capped_sessions,
+        sessions_summary,
+        sessions_truncated,
     };
     let mut human = String::new();
     human.push_str(&format!(
@@ -653,6 +684,20 @@ fn tool_probe_degraded_reason(name: &str, version: Option<&str>, probe_ok: bool)
     let lower = text.to_ascii_lowercase();
     if lower.contains("java_home") && (lower.contains("invalid") || lower.contains("error")) {
         return Some(format!("java_home_invalid: {text}"));
+    }
+    if name == "java"
+        && let Ok(home) = std::env::var("JAVA_HOME")
+        && !home.trim().is_empty()
+    {
+        let javac_name = if cfg!(windows) { "javac.exe" } else { "javac" };
+        let javac = Path::new(home.trim()).join("bin").join(javac_name);
+        if !javac.is_file() {
+            return Some(format!(
+                "java_home_invalid: JAVA_HOME={} does not contain a JDK ({} missing); point JAVA_HOME at a JDK 17+ home",
+                home.trim(),
+                javac.display()
+            ));
+        }
     }
     if !probe_ok {
         return Some(format!("version probe failed: {text}"));

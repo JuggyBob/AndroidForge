@@ -57,9 +57,17 @@ pub fn write(
     let path = safe_join(root, relative)?;
     write_atomic(&path, bytes)?;
     let sha256 = crate::util::sha256_hex(bytes);
+    let absolute = if path.is_absolute() {
+        path.to_string_lossy().into_owned()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path).to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+    };
     let mut artifact = ArtifactRef::new(kind, relative.replace('\\', "/"))
         .with_size(bytes.len() as u64)
-        .with_sha256(sha256);
+        .with_sha256(sha256)
+        .with_absolute_path(absolute);
     if let Some(description) = description {
         artifact = artifact.with_description(description);
     }
@@ -82,9 +90,17 @@ pub fn register(
         })?
         .len();
     let sha256 = sha256_file(path)?;
+    let absolute = if path.is_absolute() {
+        path.to_string_lossy().into_owned()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path).to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+    };
     let mut artifact = ArtifactRef::new(kind, relative)
         .with_size(size)
-        .with_sha256(sha256);
+        .with_sha256(sha256)
+        .with_absolute_path(absolute);
     if let Some(description) = description {
         artifact = artifact.with_description(description);
     }

@@ -13,7 +13,7 @@ pub use avd::{
 pub use manager::{
     CapacitySnapshot, EmulatorManager, EmulatorStatus, SnapshotInfo, StartedEmulator,
     StatusContext, StatusMetadata, StopResult, capacity_warning, console_port_from_serial,
-    status_metadata,
+    emulator_log_tails, status_metadata,
 };
 pub use port::{
     PortEntry, PortOwnerInfo, PortProbe, PortReservation, PortState, allocate_port,

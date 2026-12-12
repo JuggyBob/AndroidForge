@@ -31,7 +31,8 @@ pub async fn session(ctx: &CliContext, command: &SessionCommand) -> Result<Comma
     match command {
         SessionCommand::Start(args) => start(ctx, args).await,
         SessionCommand::Ensure(args) => ensure(ctx, args).await,
-        SessionCommand::Attach(args) | SessionCommand::Claim(args) => attach(ctx, args).await,
+        SessionCommand::Attach(args) => attach(ctx, args, false).await,
+        SessionCommand::Claim(args) => attach(ctx, args, true).await,
         SessionCommand::List {
             active,
             mine,
@@ -474,7 +475,11 @@ async fn start(ctx: &CliContext, args: &SessionStartArgs) -> Result<CommandSucce
     session.emulator_stderr_log_path = Some(started.stderr_log_path.clone());
     session.mark_ready(&ctx.paths)?;
     let device = started.device.clone();
-    let warnings = prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await?;
+    let mut warnings =
+        prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await?;
+    if !args.snapshot_save {
+        warnings.push("snapshot-save is off: userdata survives a graceful stop, but an unclean emulator exit may lose recent app data and the next start may find the AVD reset to its last consistent state".to_string());
+    }
     let mut success = session_success("session.start", &session, &device, warnings, None)?;
     if let Some(object) = success.result.as_object_mut() {
         let mut emulator = serde_json::to_value(&started).unwrap_or(Value::Null);
@@ -993,7 +998,7 @@ async fn ensure_once(ctx: &CliContext, args: &SessionEnsureArgs) -> Result<Comma
             prepare: args.prepare,
             no_wake: false,
         };
-        let created = attach_with_serial(ctx, &attach_args, Some(serial)).await?;
+        let created = attach_with_serial(ctx, &attach_args, Some(serial), false).await?;
         let warnings = success_warnings(&created);
         ("attached_existing", created, warnings)
     } else {
@@ -1016,7 +1021,7 @@ async fn ensure_once(ctx: &CliContext, args: &SessionEnsureArgs) -> Result<Comma
                 prepare: args.prepare,
                 no_wake: false,
             };
-            let created = attach_with_serial(ctx, &attach_args, Some(&serial)).await?;
+            let created = attach_with_serial(ctx, &attach_args, Some(&serial), false).await?;
             let warnings = success_warnings(&created);
             ("attached_existing", created, warnings)
         } else {
@@ -1080,14 +1085,19 @@ async fn ensure_once(ctx: &CliContext, args: &SessionEnsureArgs) -> Result<Comma
     )
 }
 
-async fn attach(ctx: &CliContext, args: &SessionAttachArgs) -> Result<CommandSuccess> {
-    attach_with_serial(ctx, args, None).await
+async fn attach(
+    ctx: &CliContext,
+    args: &SessionAttachArgs,
+    takeover: bool,
+) -> Result<CommandSuccess> {
+    attach_with_serial(ctx, args, None, takeover).await
 }
 
 async fn attach_with_serial(
     ctx: &CliContext,
     args: &SessionAttachArgs,
     serial_override: Option<&str>,
+    takeover: bool,
 ) -> Result<CommandSuccess> {
     let serial = serial_override
         .map(str::to_string)
@@ -1126,13 +1136,44 @@ async fn attach_with_serial(
     );
     session.create(&ctx.paths)?;
     session.bind_project(&ctx.paths, &ctx.paths.project_root.to_string_lossy())?;
+    let mut takeover_notes: Vec<String> = Vec::new();
     if let Err(error) = session.acquire_device(&ctx.paths, &serial) {
-        let _ = session.mark_failed(&ctx.paths, error.message());
-        return Err(error.session(session.id.clone()));
+        if takeover
+            && let Ok(Some(mut existing)) =
+                androidforge_core::session::owner_of_serial(&ctx.paths, &serial)
+        {
+            takeover_notes.push(format!("claim takeover: released session {} (owner '{}', project {}) and rebound {serial} to this project", existing.id, existing.owner, existing.project_root.clone().unwrap_or_else(|| "unknown".to_string())));
+            existing.release(&ctx.paths)?;
+            session
+                .acquire_device(&ctx.paths, &serial)
+                .map_err(|retry_error| retry_error.session(session.id.clone()))?;
+        } else {
+            let _ = session.mark_failed(&ctx.paths, error.message());
+            let mut enriched = error.session(session.id.clone());
+            if let Ok(Some(existing)) =
+                androidforge_core::session::owner_of_serial(&ctx.paths, &serial)
+                && existing.owner == session.owner
+            {
+                enriched = enriched.with_suggestion(format!("Same-owner session {} holds this device for another project; `androidforge session claim --serial {serial}` releases it and rebinds the device to this project explicitly.", existing.id));
+            }
+            return Err(enriched);
+        }
     }
-    let warnings = prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await?;
+    let mut warnings =
+        prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await?;
+    warnings.extend(takeover_notes);
     session.mark_ready(&ctx.paths)?;
-    session_success("session.attach", &session, &device, warnings, None)
+    session_success(
+        if takeover {
+            "session.claim"
+        } else {
+            "session.attach"
+        },
+        &session,
+        &device,
+        warnings,
+        None,
+    )
 }
 
 fn list(
@@ -1266,6 +1307,24 @@ async fn inspect(ctx: &CliContext, detailed: bool) -> Result<CommandSuccess> {
     } else {
         None
     };
+    let emulator_dead = session
+        .emulator_pid
+        .is_some_and(|pid| !androidforge_process::process_exists(pid));
+    let (emulator_log_tail, emulator_stderr_tail) = if detailed && emulator_dead {
+        androidforge_emulator::emulator_log_tails(
+            session
+                .emulator_log_path
+                .as_deref()
+                .map(std::path::Path::new),
+            session
+                .emulator_stderr_log_path
+                .as_deref()
+                .map(std::path::Path::new),
+            40,
+        )
+    } else {
+        (None, None)
+    };
     let mut result = serde_json::to_value(&session)?;
     if let Some(object) = result.as_object_mut() {
         object.insert(
@@ -1278,6 +1337,18 @@ async fn inspect(ctx: &CliContext, detailed: bool) -> Result<CommandSuccess> {
         object.insert(
             "emulator".to_string(),
             serde_json::to_value(&emulator).unwrap_or(Value::Null),
+        );
+        object.insert(
+            "emulator_log_tail".to_string(),
+            serde_json::to_value(&emulator_log_tail).unwrap_or(Value::Null),
+        );
+        object.insert(
+            "emulator_stderr_tail".to_string(),
+            serde_json::to_value(&emulator_stderr_tail).unwrap_or(Value::Null),
+        );
+        object.insert(
+            "emulator_process_dead".to_string(),
+            Value::from(detailed && emulator_dead),
         );
         object.insert(
             "heartbeat_age_seconds".to_string(),
@@ -1867,7 +1938,10 @@ async fn restart(ctx: &CliContext, args: &SessionRestartArgs) -> Result<CommandS
     session.emulator_stderr_log_path = Some(started.stderr_log_path.clone());
     session.mark_ready(&ctx.paths)?;
     let device = started.device;
-    let warnings = prepare_session(ctx, &mut session, &device, false, false).await?;
+    let mut warnings = prepare_session(ctx, &mut session, &device, false, false).await?;
+    if !session.snapshot_save {
+        warnings.push("snapshot-save is off: userdata survives a graceful stop, but an unclean emulator exit may lose recent app data and the next start may find the AVD reset to its last consistent state".to_string());
+    }
     session_success(
         "session.restart",
         &session,

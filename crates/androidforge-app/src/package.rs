@@ -151,7 +151,58 @@ pub struct IntentOutput {
     pub warnings: Vec<String>,
 }
 
-fn append_intent_selector(args: &mut Vec<String>, spec: &IntentSpec, _service: bool) {
+/// Translate an `am -f` flag value: decimal/hex integers pass through,
+/// symbolic `FLAG_ACTIVITY_*` / `FLAG_RECEIVER_*` names map to integers,
+/// anything else is a structured parameter error instead of a silent shell failure (#25).
+pub fn am_flag_value(flag: &str) -> Result<String> {
+    let trimmed = flag.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if let Ok(value) = u32::from_str_radix(hex, 16) {
+            return Ok(value.to_string());
+        }
+    } else if !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(value) = trimmed.parse::<u32>()
+    {
+        return Ok(value.to_string());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let bare = upper
+        .strip_prefix("FLAG_ACTIVITY_")
+        .or_else(|| upper.strip_prefix("FLAG_RECEIVER_"))
+        .or_else(|| upper.strip_prefix("FLAG_"))
+        .unwrap_or(&upper);
+    let mapped: Option<u32> = match bare {
+        "NEW_TASK" => Some(0x1000_0000),
+        "CLEAR_TOP" => Some(0x0400_0000),
+        "SINGLE_TOP" => Some(0x2000_0000),
+        "CLEAR_TASK" => Some(0x0000_8000),
+        "NO_HISTORY" => Some(0x4000_0000),
+        "REORDER_TO_FRONT" => Some(0x0002_0000),
+        "LAUNCHED_FROM_HISTORY" => Some(0x0010_0000),
+        "EXCLUDE_FROM_RECENTS" => Some(0x0080_0000),
+        "BROUGHT_TO_FRONT" => Some(0x0040_0000),
+        "RESET_TASK_IF_NEEDED" => Some(0x0020_0000),
+        "TASK_ON_NEW_ACTIVITY" => Some(0x0100_0000),
+        "MULTIPLE_TASK" => Some(0x0800_0000),
+        "NEW_DOCUMENT" | "CLEAR_WHEN_TASK_RESET" => Some(0x0008_0000),
+        "NO_ANIMATION" => Some(0x0001_0000),
+        "FOREGROUND" => Some(0x0100_0000),
+        "NO_ABORT" => Some(0x0400_0000),
+        "INCLUDE_STOPPED_PACKAGES" => Some(0x0000_0020),
+        "REGISTERED_ONLY_BEFORE_BOOT" => Some(0x2000_0000),
+        _ => None,
+    };
+    match mapped {
+        Some(value) => Ok(value.to_string()),
+        None => Err(ForgeError::invalid_argument(format!("unknown am flag '{flag}'")).with_suggestion("Pass an integer bitmask for `am -f` (decimal or 0x hex, e.g. 0x10000000), or a known name such as FLAG_ACTIVITY_NEW_TASK or FLAG_ACTIVITY_CLEAR_TOP.")),
+    }
+}
+
+fn append_intent_selector(args: &mut Vec<String>, spec: &IntentSpec, _service: bool) -> Result<()> {
     if let Some(component) = &spec.component {
         args.push("-n".to_string());
         args.push(component.clone());
@@ -179,7 +230,7 @@ fn append_intent_selector(args: &mut Vec<String>, spec: &IntentSpec, _service: b
     }
     for flag in &spec.flags {
         args.push("-f".to_string());
-        args.push(flag.clone());
+        args.push(am_flag_value(flag)?);
     }
     if let Some(permission) = &spec.receiver_permission {
         args.push("--receiver-permission".to_string());
@@ -188,6 +239,7 @@ fn append_intent_selector(args: &mut Vec<String>, spec: &IntentSpec, _service: b
     if spec.asynchronous {
         args.push("--async".to_string());
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,7 +639,7 @@ impl AppManager {
         }
         for flag in &spec.flags {
             args.push("-f".to_string());
-            args.push(flag.clone());
+            args.push(am_flag_value(flag)?);
         }
         let output = self
             .adb
@@ -657,7 +709,7 @@ impl AppManager {
 
     pub async fn broadcast_intent(&self, serial: &str, spec: &IntentSpec) -> Result<IntentOutput> {
         let mut args = vec!["am".to_string(), "broadcast".to_string()];
-        append_intent_selector(&mut args, spec, false);
+        append_intent_selector(&mut args, spec, false)?;
         let output = self
             .adb
             .shell_args(
@@ -699,7 +751,7 @@ impl AppManager {
             "am".to_string(),
             if stop { "stopservice" } else { "startservice" }.to_string(),
         ];
-        append_intent_selector(&mut args, spec, true);
+        append_intent_selector(&mut args, spec, true)?;
         let output = self
             .adb
             .shell_args(

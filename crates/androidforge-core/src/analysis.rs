@@ -1098,6 +1098,7 @@ mod tests {
             sha256: None,
             size_bytes: None,
             description: None,
+            absolute_path: None,
         });
         let comparison = compare_reports(&current, &baseline);
         assert!(comparison.comparable);
@@ -1192,6 +1193,7 @@ mod tests {
             sha256: None,
             size_bytes: Some(apk_bytes),
             description: None,
+            absolute_path: None,
         });
         report
     }

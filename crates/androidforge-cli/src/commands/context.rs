@@ -49,7 +49,7 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
         );
     }
 
-    let project = if include("project") {
+    let mut project = if include("project") {
         json!({
             "available": true,
             "name": ctx.config.project_name(),
@@ -152,6 +152,30 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
         lock_owner.as_ref(),
         lock_serial,
     ));
+    // Validate a configured default AVD before next-actions can suggest it (#19).
+    let mut validated_avd: Option<String> = ctx.config.file.project.default_avd.clone();
+    if session.is_none()
+        && let Some(avd) = &validated_avd
+        && let Ok(manager) = ctx.emulator_manager()
+        && let Ok(avds) = manager.list_avds().await
+    {
+        let names: Vec<String> = avds.iter().map(|info| info.name.clone()).collect();
+        // Only a non-empty known list can prove absence; an empty list
+        // (no AVDs installed / fake toolchains) leaves the configured
+        // default untouched and lets ensure surface its own error.
+        let exists = names.is_empty() || names.iter().any(|name| name == avd);
+        if let Some(object) = project.as_object_mut() {
+            object.insert("preferred_avd_exists".to_string(), json!(exists));
+            object.insert("available_avds".to_string(), json!(names));
+        }
+        if !exists {
+            warnings.push(format!(
+                "project default_avd '{avd}' does not exist; available AVDs: {}",
+                names.join(", ")
+            ));
+            validated_avd = None;
+        }
+    }
 
     let session_value = if include("session") {
         match &session {
@@ -227,6 +251,31 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
             Err(error) => device_error = Some(error.body().message.clone()),
         }
     }
+    if device.is_none()
+        && session.is_none()
+        && let Some(owner_session) = &lock_owner
+        && let Some(serial) = lock_serial
+    {
+        match ctx.adb() {
+            Ok(adb) => match adb.inspect(serial).await {
+                Ok(value) => {
+                    device_error = Some(format!(
+                        "device {serial} is attached and reachable, but owned by session {} for another project; no session exists for this project",
+                        owner_session.id
+                    ));
+                    device = Some(value);
+                }
+                Err(error) => {
+                    device_error = Some(format!(
+                        "device {serial} is owned by session {} but is not reachable: {}",
+                        owner_session.id,
+                        error.body().message
+                    ));
+                }
+            },
+            Err(error) => device_error = Some(error.body().message.clone()),
+        }
+    }
     let device_value = if include("device") {
         match &device {
             Some(device) => json!({
@@ -246,7 +295,12 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
                     "session_id": session.id,
                     "owner": session.owner,
                     "state": session.state,
-                })),
+                })).or_else(|| lock_owner.as_ref().map(|owner| json!({
+                    "session_id": owner.id,
+                    "owner": owner.owner,
+                    "state": owner.state,
+                    "project_root": owner.project_root,
+                }))),
             }),
             None => json!({
                 "available": false,
@@ -302,9 +356,10 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
             (None, Some(package)) => json!({
                 "available": false,
                 "package": package,
-                "reason": device_error.clone().unwrap_or_else(|| {
-                    "no session is active and no reachable device for the requested serial".to_string()
-                }),
+                "reason": match &lock_owner {
+                    Some(owner) => format!("no session for this project; device {} is attached but owned by session {} (project {})", lock_serial.unwrap_or("device"), owner.id, owner.project_root.clone().unwrap_or_else(|| "unknown".to_string())),
+                    None => device_error.clone().unwrap_or_else(|| "no session is active and no reachable device for the requested serial".to_string()),
+                },
             }),
             _ => json!({
                 "available": false,
@@ -516,6 +571,9 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
         &latest,
         &package,
         explicit_serial.as_deref(),
+        validated_avd.as_deref(),
+        lock_owner.as_ref(),
+        lock_serial,
     );
     let mut result = json!({
         "schema_version": 1,
@@ -637,6 +695,7 @@ fn action(reason: impl Into<String>, argv: Vec<String>, priority: &str) -> Value
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_next_actions(
     ctx: &CliContext,
     session: Option<&Session>,
@@ -645,6 +704,9 @@ fn build_next_actions(
     latest: &Option<androidforge_core::run::RunSummary>,
     package: &Option<String>,
     explicit_serial: Option<&str>,
+    validated_avd: Option<&str>,
+    lock_owner: Option<&Session>,
+    lock_serial: Option<&str>,
 ) -> Vec<Value> {
     let mut actions = Vec::new();
     if ctx.paths.project_config_path.is_none() {
@@ -661,6 +723,13 @@ fn build_next_actions(
     }
     match session {
         None => {
+            if let Some(owner_session) = lock_owner {
+                actions.push(action(
+                    format!("Device {} is attached but owned by session {} for project {}; there is no session for this project. Inspect the owning session, or take over explicitly with claim if you own it.", lock_serial.unwrap_or("device"), owner_session.id, owner_session.project_root.clone().unwrap_or_else(|| "unknown".to_string())),
+                    vec!["androidforge".to_string(), "session".to_string(), "inspect".to_string(), "--session".to_string(), owner_session.id.clone(), "--json".to_string()],
+                    "high",
+                ));
+            }
             let mut ensure = vec![
                 "androidforge".to_string(),
                 "session".to_string(),
@@ -670,8 +739,8 @@ fn build_next_actions(
             // AVD default: never suggest launching an AVD instead.
             if let Some(serial) = explicit_serial {
                 ensure.extend(["--serial".to_string(), serial.to_string()]);
-            } else if let Some(avd) = &ctx.config.file.project.default_avd {
-                ensure.extend(["--avd".to_string(), avd.clone()]);
+            } else if let Some(avd) = validated_avd {
+                ensure.extend(["--avd".to_string(), avd.to_string()]);
             } else if let Some(serial) = &ctx.config.file.project.default_device {
                 ensure.extend(["--serial".to_string(), serial.clone()]);
             }

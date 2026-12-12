@@ -347,7 +347,7 @@ pub async fn capture_failure_bundle_with_profile(
     profile: FailureProfile,
 ) -> FailureBundle {
     let (log_lines, max_log_bytes, include_dumps) = match profile {
-        FailureProfile::Compact => (200usize, 512 * 1024usize, false),
+        FailureProfile::Compact => (60usize, 128 * 1024usize, false),
         FailureProfile::Full => (
             if package.is_some() { 800 } else { 300 },
             4 * 1024 * 1024,

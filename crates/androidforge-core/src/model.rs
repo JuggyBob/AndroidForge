@@ -238,6 +238,9 @@ pub struct ArtifactRef {
     pub size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Absolute filesystem path when known (additive; `path` stays run-relative) (#27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_path: Option<String>,
 }
 
 impl ArtifactRef {
@@ -248,6 +251,7 @@ impl ArtifactRef {
             sha256: None,
             size_bytes: None,
             description: None,
+            absolute_path: None,
         }
     }
 
@@ -263,6 +267,11 @@ impl ArtifactRef {
 
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    pub fn with_absolute_path(mut self, path: impl Into<String>) -> Self {
+        self.absolute_path = Some(path.into());
         self
     }
 }

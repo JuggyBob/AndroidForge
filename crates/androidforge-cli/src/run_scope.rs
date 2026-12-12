@@ -270,7 +270,8 @@ fn failure_profile_for(ctx: &CliContext, command: &str, error: &ForgeError) -> F
     let ui_action_failure = command.starts_with("ui")
         && matches!(
             error.code(),
-            ErrorCode::SelectorNotFound
+            ErrorCode::PackageNotFound
+                | ErrorCode::SelectorNotFound
                 | ErrorCode::SelectorAmbiguous
                 | ErrorCode::ElementNotActionable
                 | ErrorCode::ElementRefStale
