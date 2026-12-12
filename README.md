@@ -6,10 +6,10 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Status: Stable](https://img.shields.io/badge/status-stable-green.svg)](#project-status)
 
-> **Stable `v1.2.0`.** AndroidForge is usable today for emulator-driven development and agent
+> **Stable `v1.2.1`.** AndroidForge is usable today for emulator-driven development and agent
 > workflows. Windows is the tested host; physical-device Maestro flows, instrumentation, snapshot
 > restore and root-only operations are not yet fully validated. Read [Project status](#project-status)
-> and the [v1.2.0 release notes](docs/release-notes/v1.2.0.md) before relying on it. The CLI is also
+> and the [v1.2.1 release notes](docs/release-notes/v1.2.1.md) before relying on it. The CLI is also
 > on crates.io: `cargo install androidforge`.
 > New in v1.2: durable jobs, session supervision, occlusion-aware UI actions, sanitized
 > evidence export, Desktop Timeline/Multi-device, and remote ADB runner support.

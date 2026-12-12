@@ -4,6 +4,12 @@ All notable changes to AndroidForge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning;
 the 1.0 line is the supported stable contract. Historical pre-1.0 entries are preserved unchanged.
 
+## [1.2.1] - 2026-12-12
+
+### Fixed
+
+CalcSuite-agent issues #17-#28: MCP physical/failure-capture globals scoped to UI-input tools, symbolic `am -f` flag names, absolute artifact paths, doctor session payload cap, JAVA_HOME reported by the java check, brief default-AVD validation and other-project device wording, session claim takeover, orphan-emulator PID recovery in gc, dead-emulator log tails in session status, observation context prioritization for ancestor-tappable labels, and smaller compact failure bundles. Also updates serde to 1.0.230 (1.0.229 was yanked) and records new zbus unmaintained advisories in `deny.toml`. Measured surface unchanged: 230 catalog commands, 232 MCP tools, 41/41 schemas. See the [v1.2.1 release notes](docs/release-notes/v1.2.1.md).
+
 ## [1.2.0] - 2026-12-11
 
 ### Added
@@ -1464,6 +1470,7 @@ First public alpha of the local-first AndroidForge CLI.
 - No GUI, daemon, cloud, telemetry, HTML reports, visual diff, release publishing or signing automation.
 
 [Unreleased]: https://github.com/JuggyBob/AndroidForge/compare/v1.1.1...HEAD
+[1.2.1]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.2.1
 [1.2.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.2.0
 [1.1.1]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.1
 [1.1.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.0
