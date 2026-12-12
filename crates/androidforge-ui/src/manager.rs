@@ -999,10 +999,20 @@ impl UiManager {
             // or drop bulk-injected text.
             let cadence = Duration::from_millis(self.text_cadence_ms.unwrap_or(0));
             for ch in text.chars() {
-                let char_encoded = escape_input_text(&ch.to_string()).map_err(|message| {
-                    ForgeError::new(ErrorCode::InvalidArgument, message).device(serial.to_string())
-                })?;
-                let output = self.adb.input_text(serial, &char_encoded).await?;
+                // Mappable ASCII goes through real key events (the IME
+                // composition path); other chars fall back to per-char
+                // `input text` (adb exposes no composition-region API).
+                let output = match keycode_for_char(ch) {
+                    Some(code) => self.adb.keyevent(serial, code, None).await?,
+                    None => {
+                        let char_encoded =
+                            escape_input_text(&ch.to_string()).map_err(|message| {
+                                ForgeError::new(ErrorCode::InvalidArgument, message)
+                                    .device(serial.to_string())
+                            })?;
+                        self.adb.input_text(serial, &char_encoded).await?
+                    }
+                };
                 let stderr = output.stderr_text();
                 if !stderr.trim().is_empty() {
                     output_notes.push(format!("input text stderr: {}", stderr.trim()));
@@ -1940,6 +1950,103 @@ impl UiManager {
         }
     }
 
+    /// Two-finger pinch-out/in gesture via the kernel input protocol
+    /// (`sendevent`, protocol B multitouch), scaled from display pixels to
+    /// device units using the touchscreen's reported ABS ranges.
+    pub async fn pinch(
+        &self,
+        serial: &str,
+        center_x: i32,
+        center_y: i32,
+        start_sep: i32,
+        end_sep: i32,
+        steps: usize,
+    ) -> Result<()> {
+        if start_sep <= 0 || end_sep <= 0 {
+            return Err(ForgeError::invalid_argument(
+                "pinch separations must be positive",
+            ));
+        }
+        let (device, max_x, max_y) = self.discover_touch(serial).await?;
+        let (disp_w, disp_h) = self
+            .adb
+            .display_size(serial)
+            .await
+            .map(|(w, h)| (w as i32, h as i32))
+            .unwrap_or((1080, 2400));
+        let scale = |x: i32, max: i32, disp: i32| {
+            if disp > 0 {
+                (x as i64 * max as i64 / disp as i64) as i32
+            } else {
+                x
+            }
+        };
+        let cx = scale(center_x, max_x, disp_w);
+        let cy = scale(center_y, max_y, disp_h);
+        let start = scale(start_sep, max_x, disp_w);
+        let end = scale(end_sep, max_x, disp_w);
+        let frames = pinch_frames(cx, cy, start, end, steps.max(1));
+        let mut script = String::new();
+        for (index, frame) in frames.iter().enumerate() {
+            if index > 0 {
+                script.push_str("sleep 0.05; ");
+            }
+            for (ty, code, value) in frame {
+                script.push_str(&format!("sendevent {device} {ty} {code} {value}; "));
+            }
+        }
+        self.adb
+            .shell_args(
+                serial,
+                &["sh".to_string(), "-c".to_string(), script],
+                Some(Duration::from_secs(30)),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn discover_touch(&self, serial: &str) -> Result<(String, i32, i32)> {
+        let output = self
+            .adb
+            .shell_args(
+                serial,
+                &["getevent".to_string(), "-pl".to_string()],
+                Some(Duration::from_secs(15)),
+                Some(256 * 1024),
+            )
+            .await?;
+        let text = output.stdout_text();
+        let mut device = String::new();
+        let mut max_x: Option<i32> = None;
+        let mut max_y: Option<i32> = None;
+        let parse_max = |line: &str| -> Option<i32> {
+            line.split("max ")
+                .nth(1)
+                .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|num| num.parse().ok())
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("add device") {
+                if !device.is_empty() && max_x.is_some() && max_y.is_some() {
+                    break;
+                }
+                device = rest.split(':').next().unwrap_or("").trim().to_string();
+                max_x = None;
+                max_y = None;
+            } else if trimmed.contains("ABS_MT_POSITION_X") {
+                max_x = parse_max(trimmed);
+            } else if trimmed.contains("ABS_MT_POSITION_Y") {
+                max_y = parse_max(trimmed);
+            }
+        }
+        match (device.is_empty(), max_x, max_y) {
+            (false, Some(x), Some(y)) => Ok((device, x, y)),
+            _ => Err(ForgeError::new(ErrorCode::UnsupportedOperation, "could not locate a multitouch touchscreen via getevent -pl").with_suggestion("Run `androidforge adb shell getevent -pl` and check the device exposes ABS_MT_POSITION_X/Y.")),
+        }
+    }
+
     async fn uptime_ns(&self, serial: &str) -> Option<u128> {
         let output = self
             .adb
@@ -1989,8 +2096,11 @@ impl UiManager {
                     if cols.len() < 15 {
                         continue;
                     }
-                    if let Ok(completed) = cols[14].trim().parse::<u128>()
+                    let completed = cols[14].trim().parse::<u128>().ok();
+                    let newest_input = cols[5].trim().parse::<u128>().ok();
+                    if let (Some(completed), Some(newest_input)) = (completed, newest_input)
                         && completed > tap_uptime_ns
+                        && newest_input >= tap_uptime_ns.saturating_sub(50_000_000)
                     {
                         best = Some(best.map_or(completed, |current| current.min(completed)));
                     }
@@ -2546,6 +2656,109 @@ fn bounds_stability_step(
     StabilityStep::Continue
 }
 
+/// Protocol-B multitouch frames for a pinch: slot down/move/up events.
+/// Event tuples are (type, code, value): EV_ABS=3, EV_KEY=1, EV_SYN=0.
+fn pinch_frames(
+    cx: i32,
+    cy: i32,
+    start_sep: i32,
+    end_sep: i32,
+    steps: usize,
+) -> Vec<Vec<(i32, i32, i32)>> {
+    const BTN_TOUCH: i32 = 330;
+    const SLOT: i32 = 47;
+    const TRACKING: i32 = 57;
+    const POS_X: i32 = 53;
+    const POS_Y: i32 = 54;
+    let mut frames = Vec::new();
+    let down = |slot: i32, x: i32, tid: i32| {
+        vec![
+            (3, SLOT, slot),
+            (3, TRACKING, tid),
+            (3, POS_X, x),
+            (3, POS_Y, cy),
+            (1, BTN_TOUCH, 1),
+            (0, 0, 0),
+        ]
+    };
+    frames.push({
+        let mut first = down(0, cx - start_sep / 2, 100);
+        first.extend(down(1, cx + start_sep / 2, 101));
+        first
+    });
+    for step in 1..=steps {
+        let sep = start_sep + (end_sep - start_sep) * step as i32 / steps as i32;
+        frames.push(vec![
+            (3, SLOT, 0),
+            (3, POS_X, cx - sep / 2),
+            (3, POS_Y, cy),
+            (0, 0, 0),
+            (3, SLOT, 1),
+            (3, POS_X, cx + sep / 2),
+            (3, POS_Y, cy),
+            (0, 0, 0),
+        ]);
+    }
+    frames.push(vec![
+        (3, SLOT, 0),
+        (3, TRACKING, -1),
+        (0, 0, 0),
+        (3, SLOT, 1),
+        (3, TRACKING, -1),
+        (1, BTN_TOUCH, 0),
+        (0, 0, 0),
+    ]);
+    frames
+}
+
+fn keycode_for_char(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'a' => "KEYCODE_A",
+        'b' => "KEYCODE_B",
+        'c' => "KEYCODE_C",
+        'd' => "KEYCODE_D",
+        'e' => "KEYCODE_E",
+        'f' => "KEYCODE_F",
+        'g' => "KEYCODE_G",
+        'h' => "KEYCODE_H",
+        'i' => "KEYCODE_I",
+        'j' => "KEYCODE_J",
+        'k' => "KEYCODE_K",
+        'l' => "KEYCODE_L",
+        'm' => "KEYCODE_M",
+        'n' => "KEYCODE_N",
+        'o' => "KEYCODE_O",
+        'p' => "KEYCODE_P",
+        'q' => "KEYCODE_Q",
+        'r' => "KEYCODE_R",
+        's' => "KEYCODE_S",
+        't' => "KEYCODE_T",
+        'u' => "KEYCODE_U",
+        'v' => "KEYCODE_V",
+        'w' => "KEYCODE_W",
+        'x' => "KEYCODE_X",
+        'y' => "KEYCODE_Y",
+        'z' => "KEYCODE_Z",
+        '0' => "KEYCODE_0",
+        '1' => "KEYCODE_1",
+        '2' => "KEYCODE_2",
+        '3' => "KEYCODE_3",
+        '4' => "KEYCODE_4",
+        '5' => "KEYCODE_5",
+        '6' => "KEYCODE_6",
+        '7' => "KEYCODE_7",
+        '8' => "KEYCODE_8",
+        '9' => "KEYCODE_9",
+        ' ' => "KEYCODE_SPACE",
+        '.' => "KEYCODE_PERIOD",
+        ',' => "KEYCODE_COMMA",
+        '-' => "KEYCODE_MINUS",
+        '=' => "KEYCODE_EQUALS",
+        '\n' => "KEYCODE_ENTER",
+        _ => return None,
+    })
+}
+
 fn text_verification_matches(actual: &str, requested: &str, expected: &str) -> bool {
     actual == expected || (!requested.is_empty() && actual == requested)
 }
@@ -2711,6 +2924,16 @@ mod tests {
         let first_move = script.find("MOVE").unwrap();
         assert!(down < hold && hold < first_move, "{script}");
         assert!(script.contains("sleep 0.100"), "{script}");
+    }
+
+    #[test]
+    fn pinch_frames_encode_down_move_up() {
+        let frames = pinch_frames(500, 500, 100, 300, 2);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0].iter().filter(|e| **e == (1, 330, 1)).count(), 2);
+        assert!(frames[3].contains(&(3, 57, -1)));
+        assert!(frames[3].contains(&(1, 330, 0)));
+        assert!(frames[1].contains(&(3, 53, 400))); // step 1/2: sep=200, x=500-100
     }
 
     #[test]

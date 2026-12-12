@@ -29,8 +29,9 @@ use crate::cli::{
     BaselineCommand, BaselineCompareArgs, BaselineSaveArgs, CaptureAssertColorArgs, CaptureCommand,
     CaptureContrastArgs, CaptureFrameArgs, CaptureLaunchArgs, CaptureScreenshotArgs,
     DiagnosticsCollectArgs, DiagnosticsCommand, DiagnosticsFramesArgs, DiagnosticsPerformanceArgs,
-    LogcatCommand, LogcatPeekArgs, LogcatPollArgs, LogcatQueryArgs, LogcatStartArgs,
-    LogcatTailArgs, LogcatWatchArgs, RecordCommand, RecordExtractArgs, RecordStartArgs,
+    LogcatCapturePollArgs, LogcatCommand, LogcatPeekArgs, LogcatPollArgs, LogcatQueryArgs,
+    LogcatStartArgs, LogcatTailArgs, LogcatWatchArgs, RecordCommand, RecordExtractArgs,
+    RecordStartArgs,
 };
 use crate::commands::common::{self, success};
 use crate::context::{CliContext, Risk};
@@ -1975,6 +1976,7 @@ async fn logcat(ctx: &CliContext, command: &LogcatCommand) -> Result<CommandSucc
         LogcatCommand::Tail(args) => logcat_tail(ctx, args).await,
         LogcatCommand::Peek(args) => logcat_peek(ctx, args).await,
         LogcatCommand::Poll(args) => logcat_poll(ctx, args).await,
+        LogcatCommand::CapturePoll(args) => logcat_capture_poll(ctx, args).await,
         LogcatCommand::Query(args) => logcat_query(ctx, args).await,
         LogcatCommand::Watch(_) => Err(ForgeError::new(
             ErrorCode::UnsupportedOperation,
@@ -2081,6 +2083,51 @@ async fn logcat_tail(ctx: &CliContext, args: &LogcatTailArgs) -> Result<CommandS
         },
     )
     .await
+}
+
+async fn logcat_capture_poll(
+    ctx: &CliContext,
+    args: &LogcatCapturePollArgs,
+) -> Result<CommandSuccess> {
+    let session = ctx.require_session()?;
+    let stream = LogcatStream::new(ctx.adb()?, ctx.paths.clone());
+    let state = stream.load(&session.id)?.ok_or_else(|| {
+        ForgeError::new(
+            ErrorCode::InvalidArgument,
+            "no logcat capture is active for this session",
+        )
+        .with_suggestion("Start one with `diagnostics logcat start`.")
+        .session(session.id.clone())
+    })?;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let raw_path = std::path::PathBuf::from(&state.run_dir).join(&state.raw_relative_path);
+    let total = std::fs::metadata(&raw_path).map(|m| m.len()).unwrap_or(0);
+    let reset = args.offset > total;
+    let start = if reset { 0 } else { args.offset };
+    let cap = args.max_bytes.unwrap_or(256 * 1024).min(4 * 1024 * 1024);
+    let mut file = std::fs::File::open(&raw_path).map_err(|error| {
+        ForgeError::new(
+            ErrorCode::FileNotFound,
+            format!("could not open capture file: {error}"),
+        )
+    })?;
+    file.seek(SeekFrom::Start(start)).map_err(|error| {
+        ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!("could not seek capture file: {error}"),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes).map_err(|error| {
+        ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!("could not read capture file: {error}"),
+        )
+    })?;
+    let next_offset = start + bytes.len() as u64;
+    let text = ctx.redactor().redact(&String::from_utf8_lossy(&bytes));
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    Ok(success("diagnostics.logcat.capture-poll", serde_json::json!({"lines": lines, "line_count": lines.len(), "offset": args.offset, "next_offset": next_offset, "total_bytes": total, "buffer_reset": reset, "truncated": next_offset < total}), format!("Capture delta: {} new bytes (offset {} -> {})\n", bytes.len(), args.offset, next_offset)).with_session(session.id).with_device(state.serial))
 }
 
 async fn logcat_poll(ctx: &CliContext, args: &LogcatPollArgs) -> Result<CommandSuccess> {

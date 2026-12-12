@@ -14,8 +14,8 @@ use serde_json::json;
 use crate::cli::{
     PostconditionArgs, SelectorArgs, UiAssertBoundsArgs, UiAssertNoTextArgs, UiAuditA11yArgs,
     UiBoundsArgs, UiCommand, UiDismissOverlaysArgs, UiDragArgs, UiDumpArgs, UiFlowArgs,
-    UiInspectArgs, UiKeyEventArgs, UiScrollArgs, UiScrollToArgs, UiSelectorArgs, UiSettleArgs,
-    UiSwipeArgs, UiTextArgs, UiWaitArgs,
+    UiInspectArgs, UiKeyEventArgs, UiPinchArgs, UiScrollArgs, UiScrollToArgs, UiSelectorArgs,
+    UiSettleArgs, UiSwipeArgs, UiTextArgs, UiWaitArgs,
 };
 use crate::commands::common::{require_selector, success};
 use crate::commands::observation;
@@ -32,6 +32,7 @@ fn ui_input_operation(command: &UiCommand) -> Option<&'static str> {
         UiCommand::LongPress(_) => Some("long-pressing the screen"),
         UiCommand::Drag(_) => Some("dragging on the screen"),
         UiCommand::Flow(_) => Some("running a UI flow"),
+        UiCommand::Pinch(_) => Some("pinching the screen"),
         UiCommand::Text(_) => Some("typing text into a field"),
         UiCommand::Clear(_) => Some("clearing text in a field"),
         UiCommand::Scroll(_) | UiCommand::ScrollTo(_) => Some("scrolling the screen"),
@@ -1116,6 +1117,7 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
         UiCommand::Drag(args) => drag(ctx, session.as_ref(), &device, args).await,
         UiCommand::Text(args) => text(ctx, session.as_ref(), &device, args).await,
         UiCommand::Flow(args) => flow(ctx, session.as_ref(), &device, args).await,
+        UiCommand::Pinch(args) => pinch(ctx, session.as_ref(), &device, args).await,
         UiCommand::Clear(args) => clear(ctx, session.as_ref(), &device, args).await,
         UiCommand::DismissOverlays(args) => {
             dismiss_overlays(ctx, session.as_ref(), &device, args).await
@@ -1958,6 +1960,20 @@ impl FlowStep {
             || self.role.is_some()
             || self.index.is_some()
     }
+}
+
+async fn pinch(
+    ctx: &CliContext,
+    session: Option<&Session>,
+    device: &androidforge_core::model::Device,
+    args: &UiPinchArgs,
+) -> Result<CommandSuccess> {
+    let serial = device.serial.clone();
+    execute_in_run!(ctx, "ui.pinch", Some("ui pinch"), session, Some(device), true, |_run| async {
+        let ui = ctx.ui_manager()?;
+        ui.pinch(&serial, args.center_x, args.center_y, args.start_sep, args.end_sep, args.steps).await?;
+        Ok(success("ui.pinch", serde_json::json!({"center_x": args.center_x, "center_y": args.center_y, "start_sep": args.start_sep, "end_sep": args.end_sep, "steps": args.steps}), format!("Pinch {}->{} around ({},{})\n", args.start_sep, args.end_sep, args.center_x, args.center_y)).with_optional_session(session_id(session)).with_device(serial.clone()))
+    }).await
 }
 
 async fn flow(

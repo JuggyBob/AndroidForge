@@ -1433,12 +1433,100 @@ pub fn tool_definitions() -> Vec<Value> {
         }
         tools.push(generated_tool(&command));
     }
+    ensure_property_descriptions(&mut tools);
     tools
 }
 
-/// Global flags that MCP tools must never advertise or forward. Physical
-/// capability flags are intentionally in this list: an MCP caller cannot
-/// self-approve a physical-device mutation.
+/// Every advertised MCP parameter carries a description: curated schemas
+/// keep their hand-written text where present; known globals get canonical
+/// text; anything else points at the CLI help for that parameter (#25 pattern).
+fn ensure_property_descriptions(tools: &mut [Value]) {
+    let known: std::collections::HashMap<&str, &str> = [
+        ("session", "Session id to operate on."),
+        (
+            "project",
+            "Project directory containing .androidforge/project.toml.",
+        ),
+        ("serial", "Device serial."),
+        ("dry_run", "Plan only; make no changes."),
+        (
+            "confirm",
+            "Required for mutating commands unless dry_run is true.",
+        ),
+        (
+            "output_profile",
+            "Output detail profile: full, compact or brief.",
+        ),
+        ("run", "Run id to append steps to."),
+        ("adb_host", "Remote ADB server host (loopback/LAN only)."),
+        (
+            "adb_port",
+            "Remote ADB server port (default 5037 with adb_host).",
+        ),
+        (
+            "echo_commands",
+            "Include exact executed command lines in the envelope.",
+        ),
+        (
+            "failure_profile",
+            "Failure-evidence profile on error: compact or full.",
+        ),
+        (
+            "no_failure_capture",
+            "Skip failure-evidence capture on error.",
+        ),
+        (
+            "allow_physical_mutation",
+            "Explicit per-call physical-device mutation confirmation.",
+        ),
+        (
+            "allow_physical_app_control",
+            "Explicit per-call physical-device app-control confirmation.",
+        ),
+        (
+            "allow_physical_data",
+            "Explicit per-call physical-device data confirmation.",
+        ),
+        (
+            "allow_physical_network",
+            "Explicit per-call physical-device network confirmation.",
+        ),
+        (
+            "allow_physical_install",
+            "Explicit per-call physical-device install confirmation.",
+        ),
+        (
+            "allow_physical_input",
+            "Explicit per-call physical-device input confirmation.",
+        ),
+    ]
+    .into_iter()
+    .collect();
+    for tool in tools.iter_mut() {
+        let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() else {
+            continue;
+        };
+        for (key, schema) in properties.iter_mut() {
+            let missing = schema
+                .get("description")
+                .and_then(Value::as_str)
+                .is_none_or(|d| d.trim().is_empty());
+            if missing {
+                let text = known
+                    .get(key.as_str())
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| format!("See `androidforge --help` for '{key}'."));
+                if let Some(object) = schema.as_object_mut() {
+                    object.insert("description".to_string(), Value::String(text));
+                }
+            }
+        }
+    }
+}
+
+/// Global flags handled by push_global/common properties instead of the
+/// per-command catalog arguments (physical flags are stripped here and
+/// re-added explicitly only on UI-input surfaces).
 fn is_stripped_global(key: &str) -> bool {
     // Catalog longs are kebab-case (--allow-physical-data) while this list is
     // snake-case; normalize before matching or physical flags leak into MCP.
@@ -1876,22 +1964,16 @@ fn call_tool(id: Value, params: &Value) -> Value {
                     name,
                     "androidforge_capture_screenshot" | "androidforge_ui_screenshot"
                 )
+                && let Ok(value) = serde_json::from_str::<Value>(stdout.trim())
+                && let Some(path) = value["result"]["artifact"]["absolute_path"]
+                    .as_str()
+                    .or_else(|| value["result"]["local_path"].as_str())
+                && let Ok(bytes) = std::fs::read(path)
+                && bytes.len() <= 8 * 1024 * 1024
+                && let Some(content) = result["content"].as_array_mut()
             {
-                if let Ok(value) = serde_json::from_str::<Value>(stdout.trim()) {
-                    let path = value["result"]["artifact"]["absolute_path"]
-                        .as_str()
-                        .or_else(|| value["result"]["local_path"].as_str());
-                    if let Some(path) = path {
-                        if let Ok(bytes) = std::fs::read(path) {
-                            if bytes.len() <= 8 * 1024 * 1024 {
-                                use base64::Engine as _;
-                                if let Some(content) = result["content"].as_array_mut() {
-                                    content.push(json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "mimeType": "image/png"}));
-                                }
-                            }
-                        }
-                    }
-                }
+                use base64::Engine as _;
+                content.push(json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "mimeType": "image/png"}));
             }
             result_response(id, result)
         }
@@ -4338,6 +4420,27 @@ mod tests {
             error.contains("confirm=true"),
             "scoped flag bypassed MCP confirmation: {error}"
         );
+    }
+
+    #[test]
+    fn every_mcp_parameter_has_a_description() {
+        for tool in tool_definitions() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            let properties = &tool["inputSchema"]["properties"];
+            let Some(properties) = properties.as_object() else {
+                continue;
+            };
+            for (key, schema) in properties {
+                let description = schema
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                assert!(
+                    !description.trim().is_empty(),
+                    "{name}.{key} has no description"
+                );
+            }
+        }
     }
 
     #[test]

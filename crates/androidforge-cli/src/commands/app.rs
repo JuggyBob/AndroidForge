@@ -2322,10 +2322,10 @@ async fn open_uri(ctx: &CliContext, args: &AppOpenUriArgs) -> Result<CommandSucc
     execute_in_run!(ctx, "app.open-uri", Some("app open-uri"), session.as_ref(), Some(&device), true, |_run| async {
         let app = ctx.app_manager()?;
         let landing = app.open_deep_link(&serial, &uri, expect_package.as_deref()).await?;
-        if let Some(expected) = &expect_package {
-            if landing.package.as_deref() != Some(expected.as_str()) {
-                return Err(ForgeError::new(ErrorCode::UiAssertionFailed, format!("deep link landed on {:?}, expected package {expected}", landing.package)).with_context("landing", serde_json::to_value(&landing).unwrap_or(serde_json::Value::Null)).device(serial.clone()));
-            }
+        if let Some(expected) = &expect_package
+            && landing.package.as_deref() != Some(expected.as_str())
+        {
+            return Err(ForgeError::new(ErrorCode::UiAssertionFailed, format!("deep link landed on {:?}, expected package {expected}", landing.package)).with_context("landing", serde_json::to_value(&landing).unwrap_or(serde_json::Value::Null)).device(serial.clone()));
         }
         if let Some(expected_activity) = &expect_activity {
             let landed_activity = landing.activity.clone().unwrap_or_default();

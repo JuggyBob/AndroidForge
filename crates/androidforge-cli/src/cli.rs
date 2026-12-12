@@ -1682,6 +1682,8 @@ pub enum UiCommand {
     LongPress(UiTapArgs),
     /// Perform a press-move-release drag with optional holds and mid-gesture capture.
     Drag(UiDragArgs),
+    /// Two-finger pinch gesture via kernel multitouch events (`sendevent`).
+    Pinch(UiPinchArgs),
     /// Execute an atomic sequence of UI steps in one invocation (tap/wait/assert/text/scroll/screenshot/...). Steps are a JSON array via --steps or --steps-file.
     Flow(UiFlowArgs),
     Text(UiTextArgs),
@@ -1935,6 +1937,23 @@ pub struct UiFlowArgs {
     /// Path to a JSON file containing the steps array.
     #[arg(long = "steps-file")]
     pub steps_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct UiPinchArgs {
+    /// Gesture centre X in display pixels.
+    pub center_x: i32,
+    /// Gesture centre Y in display pixels.
+    pub center_y: i32,
+    /// Initial finger separation in pixels.
+    #[arg(long = "start-sep")]
+    pub start_sep: i32,
+    /// Final finger separation in pixels (larger = pinch out).
+    #[arg(long = "end-sep")]
+    pub end_sep: i32,
+    /// Interpolation steps between start and end separation.
+    #[arg(long, default_value_t = 10)]
+    pub steps: usize,
 }
 
 #[derive(Debug, Args)]
@@ -2498,11 +2517,23 @@ pub enum LogcatCommand {
     Query(LogcatQueryArgs),
     /// Delta-poll logcat: return only lines after a cursor from a prior poll.
     Poll(LogcatPollArgs),
+    /// Read new bytes from the active streaming capture file by byte offset.
+    CapturePoll(LogcatCapturePollArgs),
     /// Stream log records, crashes and ANRs as NDJSON.
     Watch(LogcatWatchArgs),
     Start(LogcatStartArgs),
     Stop,
     Status,
+}
+
+#[derive(Debug, Args)]
+pub struct LogcatCapturePollArgs {
+    /// Byte offset into the capture raw file from a previous poll (0 = start).
+    #[arg(long, default_value_t = 0)]
+    pub offset: u64,
+    /// Maximum bytes to return in one poll (default 256 KiB).
+    #[arg(long = "max-bytes")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Args)]

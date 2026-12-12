@@ -117,11 +117,31 @@ async fn sensors(ctx: &CliContext, args: &DevicesSensorsArgs) -> Result<CommandS
     let session = ctx.load_session(false)?;
     let device = ctx.resolve_device(session.as_ref()).await?;
     if !device.serial.starts_with("emulator-") {
-        return Err(ForgeError::new(
-            ErrorCode::UnsupportedOperation,
-            "sensor controls require an emulator (adb emu console)",
-        )
-        .device(device.serial.clone()));
+        // Physical fallback: the sensorservice shell command where the build
+        // exposes it. Output/errors surface verbatim; many builds restrict it.
+        let adb = ctx.adb()?;
+        let mut cmd_args: Vec<String> = vec!["cmd".to_string(), "sensorservice".to_string()];
+        if args.list || args.name.is_none() {
+            cmd_args.push("list".to_string());
+        } else if let Some(value) = &args.value {
+            ctx.ensure_risk_allowed(&device, Risk::Data, "setting a device sensor")?;
+            cmd_args.push("set".to_string());
+            cmd_args.push(args.name.clone().unwrap());
+            cmd_args.push(value.clone());
+        } else {
+            cmd_args.push("get".to_string());
+            cmd_args.push(args.name.clone().unwrap());
+        }
+        let output = adb
+            .shell_args(
+                &device.serial,
+                &cmd_args,
+                Some(Duration::from_secs(15)),
+                Some(64 * 1024),
+            )
+            .await?;
+        let text = output.combined_text();
+        return Ok(success("devices.sensors", serde_json::json!({"serial": device.serial, "via": "cmd sensorservice", "output": text}), format!("{text}\n")).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(device.serial.clone()));
     }
     let adb = ctx.adb()?;
     if args.list {

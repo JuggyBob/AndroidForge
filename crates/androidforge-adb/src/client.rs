@@ -1,5 +1,8 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 pub use androidforge_core::toolchain::RemoteAdbServer;
 
@@ -125,6 +128,95 @@ pub struct AdbClient {
     /// Remote ADB server (`ADB_SERVER_SOCKET`); `None` is the historic
     /// local-server behaviour, byte-identical when unset.
     pub remote_server: Option<RemoteAdbServer>,
+    /// Shared persistent shell slot (opt-in via ANDROIDFORGE_PERSISTENT_SHELL).
+    persistent_shell: Arc<tokio::sync::Mutex<Option<PersistentShell>>>,
+}
+
+/// One long-lived `adb shell` process. Commands are delimited by a sentinel
+/// echo carrying the previous command's exit code; on timeout or EOF the
+/// session is discarded and respawned by the next caller.
+pub struct PersistentShell {
+    serial: String,
+    _child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
+    counter: u64,
+}
+
+impl std::fmt::Debug for PersistentShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentShell")
+            .field("serial", &self.serial)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PersistentShell {
+    async fn run(
+        &mut self,
+        script: &str,
+        timeout: Duration,
+        max_output: usize,
+    ) -> Result<(Vec<u8>, i32, bool)> {
+        self.counter += 1;
+        let marker = format!("__AF_END_{}__", self.counter);
+        let payload = format!("{script}\n__ec=$?; echo {marker}$__ec\n");
+        self.stdin
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|error| {
+                ForgeError::new(
+                    ErrorCode::CommandFailed,
+                    format!("persistent shell write failed: {error}"),
+                )
+            })?;
+        self.stdin.flush().await.map_err(|error| {
+            ForgeError::new(
+                ErrorCode::CommandFailed,
+                format!("persistent shell flush failed: {error}"),
+            )
+        })?;
+        let mut out: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut line = String::new();
+            let read = tokio::time::timeout_at(deadline, self.reader.read_line(&mut line)).await;
+            match read {
+                Ok(Ok(0)) => {
+                    return Err(ForgeError::new(
+                        ErrorCode::CommandFailed,
+                        "persistent shell closed (device disconnected?)",
+                    ));
+                }
+                Ok(Ok(_)) => {
+                    if let Some(rest) = line.strip_prefix(&marker) {
+                        let code: i32 = rest.trim().parse().unwrap_or(-1);
+                        return Ok((out, code, truncated));
+                    }
+                    if out.len() + line.len() > max_output {
+                        truncated = true;
+                        let keep = max_output.saturating_sub(out.len());
+                        out.extend_from_slice(&line.as_bytes()[..keep.min(line.len())]);
+                    } else {
+                        out.extend_from_slice(line.as_bytes());
+                    }
+                }
+                Ok(Err(error)) => {
+                    return Err(ForgeError::new(
+                        ErrorCode::CommandFailed,
+                        format!("persistent shell read failed: {error}"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(ForgeError::new(
+                        ErrorCode::CommandTimeout,
+                        "persistent shell command timed out",
+                    ));
+                }
+            }
+        }
+    }
 }
 
 impl AdbClient {
@@ -135,6 +227,7 @@ impl AdbClient {
             default_timeout,
             trace,
             remote_server: None,
+            persistent_shell: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -409,8 +502,96 @@ impl AdbClient {
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ");
+        if std::env::var_os("ANDROIDFORGE_PERSISTENT_SHELL").is_some() {
+            return self
+                .shell_args_persistent(serial, &remote, timeout, max_output)
+                .await;
+        }
         self.run_checked(Some(serial), &[s("shell"), remote], timeout, max_output)
             .await
+    }
+
+    async fn shell_args_persistent(
+        &self,
+        serial: &str,
+        remote: &str,
+        timeout: Option<Duration>,
+        max_output: Option<usize>,
+    ) -> Result<CommandOutput> {
+        let started = Instant::now();
+        let effective_timeout = timeout.unwrap_or(self.default_timeout);
+        let cap = max_output.unwrap_or(16 * 1024 * 1024);
+        let mut slot = self.persistent_shell.lock().await;
+        let needs_spawn = slot.as_ref().is_none_or(|shell| shell.serial != serial);
+        if needs_spawn {
+            *slot = Some(self.spawn_persistent_shell(serial).await?);
+        }
+        let shell = slot.as_mut().expect("persistent shell just spawned");
+        let remote_owned = remote.to_string();
+        match shell.run(&remote_owned, effective_timeout, cap).await {
+            Ok((stdout, exit_code, stdout_truncated)) => {
+                let output = CommandOutput {
+                    program: self.adb.to_string_lossy().into_owned(),
+                    args: vec![
+                        "-s".to_string(),
+                        serial.to_string(),
+                        "shell".to_string(),
+                        remote.to_string(),
+                    ],
+                    exit_code: Some(exit_code),
+                    success: exit_code == 0,
+                    stdout,
+                    stderr: Vec::new(),
+                    stdout_truncated,
+                    stderr_truncated: false,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    timed_out: false,
+                };
+                if output.success {
+                    Ok(output)
+                } else {
+                    Err(map_adb_failure(output, Some(serial), self.adb.as_path()))
+                }
+            }
+            Err(error) => {
+                *slot = None;
+                Err(error)
+            }
+        }
+    }
+
+    async fn spawn_persistent_shell(&self, serial: &str) -> Result<PersistentShell> {
+        let mut command = tokio::process::Command::new(&self.adb);
+        command
+            .args(["-s", serial, "shell"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(socket) = self.adb_server_socket() {
+            command.env("ADB_SERVER_SOCKET", socket);
+        } else {
+            command.env_remove("ADB_SERVER_SOCKET");
+        }
+        let mut child = command.spawn().map_err(|error| {
+            ForgeError::new(
+                ErrorCode::CommandFailed,
+                format!("could not spawn persistent adb shell: {error}"),
+            )
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            ForgeError::new(ErrorCode::Internal, "persistent shell stdin unavailable")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            ForgeError::new(ErrorCode::Internal, "persistent shell stdout unavailable")
+        })?;
+        Ok(PersistentShell {
+            serial: serial.to_string(),
+            _child: child,
+            stdin,
+            reader: tokio::io::BufReader::new(stdout),
+            counter: 0,
+        })
     }
 
     /// Like shell_args but returns the raw output even on non-zero exit or

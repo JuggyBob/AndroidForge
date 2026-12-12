@@ -43,6 +43,229 @@ pub struct AppStateDump {
     pub databases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datastore_files: Vec<String>,
+    /// Parsed DataStore contents: preferences files decoded by key, other
+    /// files as a generic protobuf wire dump. Bounded (5 files, 512 KiB each).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datastore_parsed: Vec<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod pb_tests {
+    use super::*;
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        out
+    }
+    fn len_field(field: u64, bytes: &[u8]) -> Vec<u8> {
+        let mut out = varint((field << 3) | 2);
+        out.extend(varint(bytes.len() as u64));
+        out.extend(bytes);
+        out
+    }
+    #[test]
+    fn parses_preferences_map_entries() {
+        let pref_string = len_field(2, b"dark");
+        let entry1 = [len_field(1, b"theme"), len_field(2, &pref_string)].concat();
+        let mut pref_int = varint(3 << 3);
+        pref_int.extend(varint(42));
+        let entry2 = [len_field(1, b"count"), len_field(2, &pref_int)].concat();
+        let top = [len_field(1, &entry1), len_field(1, &entry2)].concat();
+        let parsed = parse_preferences_pb(&top).expect("preferences map");
+        assert_eq!(
+            parsed,
+            vec![
+                ("theme".to_string(), serde_json::json!("dark")),
+                ("count".to_string(), serde_json::json!(42))
+            ]
+        );
+    }
+    #[test]
+    fn generic_wire_dump_handles_garbage() {
+        assert_eq!(generic_wire_dump(&[0xff, 0xff], 0).len(), 1);
+    }
+}
+
+fn pb_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+enum PbVal {
+    Varint(u64),
+    Len(Vec<u8>),
+    Fixed32(u32),
+    Fixed64(u64),
+}
+
+fn pb_fields(bytes: &[u8]) -> Option<Vec<(u32, PbVal)>> {
+    let mut fields = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let key = pb_varint(bytes, &mut pos)?;
+        let field = (key >> 3) as u32;
+        let wire = (key & 7) as u32;
+        if field == 0 {
+            return None;
+        }
+        let value = match wire {
+            0 => PbVal::Varint(pb_varint(bytes, &mut pos)?),
+            2 => {
+                let len = pb_varint(bytes, &mut pos)? as usize;
+                let end = pos.checked_add(len)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                let slice = bytes[pos..end].to_vec();
+                pos = end;
+                PbVal::Len(slice)
+            }
+            5 => {
+                if pos + 4 > bytes.len() {
+                    return None;
+                }
+                let v = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
+                pos += 4;
+                PbVal::Fixed32(v)
+            }
+            1 => {
+                if pos + 8 > bytes.len() {
+                    return None;
+                }
+                let v = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+                pos += 8;
+                PbVal::Fixed64(v)
+            }
+            _ => return None,
+        };
+        fields.push((field, value));
+    }
+    Some(fields)
+}
+
+/// Parse an androidx DataStore PreferencesMap (.preferences_pb) by wire format.
+pub fn parse_preferences_pb(bytes: &[u8]) -> Option<Vec<(String, serde_json::Value)>> {
+    let top = pb_fields(bytes)?;
+    let mut entries = Vec::new();
+    for (field, value) in &top {
+        if *field != 1 {
+            continue;
+        }
+        let PbVal::Len(entry_bytes) = value else {
+            return None;
+        };
+        let entry_fields = pb_fields(entry_bytes)?;
+        let mut key: Option<String> = None;
+        let mut preference: Option<serde_json::Value> = None;
+        for (efield, evalue) in &entry_fields {
+            match (*efield, evalue) {
+                (1, PbVal::Len(raw)) => key = String::from_utf8(raw.clone()).ok(),
+                (2, PbVal::Len(raw)) => preference = parse_preference(raw),
+                _ => {}
+            }
+        }
+        entries.push((key?, preference?));
+    }
+    Some(entries)
+}
+
+fn parse_preference(bytes: &[u8]) -> Option<serde_json::Value> {
+    let fields = pb_fields(bytes)?;
+    for (field, value) in &fields {
+        match (field, value) {
+            (2, PbVal::Len(raw)) => {
+                return Some(serde_json::Value::String(
+                    String::from_utf8_lossy(raw).into_owned(),
+                ));
+            }
+            (3, PbVal::Varint(v)) => return Some(serde_json::json!(*v as i32 as i64)),
+            (4, PbVal::Varint(v)) => return Some(serde_json::json!(*v as i64)),
+            (5, PbVal::Fixed32(bits)) => {
+                return Some(serde_json::json!(f32::from_bits(*bits) as f64));
+            }
+            (6, PbVal::Fixed64(bits)) => return Some(serde_json::json!(f64::from_bits(*bits))),
+            (7, PbVal::Varint(v)) => return Some(serde_json::json!(*v != 0)),
+            (8, PbVal::Len(raw)) => {
+                return Some(
+                    serde_json::json!({"bytes_hex": raw.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
+                );
+            }
+            (9, PbVal::Len(raw)) => {
+                let set_fields = pb_fields(raw)?;
+                let strings: Vec<String> = set_fields
+                    .iter()
+                    .filter_map(|(f, v)| {
+                        if *f == 1 {
+                            let PbVal::Len(raw) = v else { return None };
+                            String::from_utf8(raw.clone()).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                return Some(serde_json::Value::Array(
+                    strings.into_iter().map(serde_json::Value::String).collect(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Generic protobuf wire dump (bounded recursion) for non-preferences files.
+pub fn generic_wire_dump(bytes: &[u8], depth: usize) -> Vec<serde_json::Value> {
+    let Some(fields) = pb_fields(bytes) else {
+        return vec![serde_json::json!({"unparsed_bytes": bytes.len()})];
+    };
+    fields
+        .iter()
+        .take(50)
+        .map(|(field, value)| match value {
+            PbVal::Varint(v) => serde_json::json!({"field": field, "varint": v}),
+            PbVal::Fixed32(v) => serde_json::json!({"field": field, "fixed32": v}),
+            PbVal::Fixed64(v) => serde_json::json!({"field": field, "fixed64": v}),
+            PbVal::Len(raw) => {
+                if depth < 2 {
+                    if raw.len() > 1
+                        && let Ok(text) = std::str::from_utf8(raw)
+                        && !text.is_empty()
+                        && text.chars().all(|c| !c.is_control())
+                    {
+                        return serde_json::json!({"field": field, "string": text});
+                    }
+                    let nested = generic_wire_dump(raw, depth + 1);
+                    if nested.len() == 1 && nested[0].get("unparsed_bytes").is_some() {
+                        serde_json::json!({"field": field, "bytes": raw.len()})
+                    } else {
+                        serde_json::json!({"field": field, "message": nested})
+                    }
+                } else {
+                    serde_json::json!({"field": field, "bytes": raw.len()})
+                }
+            }
+        })
+        .collect()
 }
 
 pub struct AppFiles {
@@ -397,11 +620,45 @@ impl AppFiles {
         }
         let databases = list_dir("databases".to_string()).await;
         let datastore_files = list_dir("files/datastore".to_string()).await;
+        let mut datastore_parsed = Vec::new();
+        for name in datastore_files.iter().take(5) {
+            if name.contains('/') || name.contains('\\') {
+                continue;
+            }
+            let output = self
+                .adb
+                .exec_out_args(
+                    serial,
+                    &[
+                        "run-as".to_string(),
+                        package.to_string(),
+                        "cat".to_string(),
+                        format!("files/datastore/{name}"),
+                    ],
+                    Some(Duration::from_secs(20)),
+                    Some(512 * 1024),
+                )
+                .await;
+            let Ok(output) = output else { continue };
+            if output.stdout_truncated {
+                datastore_parsed.push(serde_json::json!({"file": name, "truncated": true}));
+                continue;
+            }
+            if name.ends_with(".preferences_pb") {
+                match parse_preferences_pb(&output.stdout) {
+                    Some(entries) => datastore_parsed.push(serde_json::json!({"file": name, "kind": "preferences", "entries": entries})),
+                    None => datastore_parsed.push(serde_json::json!({"file": name, "kind": "generic", "wire": generic_wire_dump(&output.stdout, 0)})),
+                }
+            } else {
+                datastore_parsed.push(serde_json::json!({"file": name, "kind": "generic", "wire": generic_wire_dump(&output.stdout, 0)}));
+            }
+        }
         Ok(AppStateDump {
             package: package.to_string(),
             prefs,
             databases,
             datastore_files,
+            datastore_parsed,
         })
     }
 

@@ -437,6 +437,7 @@ fn ui_name(command: &UiCommand) -> &'static str {
         UiCommand::Tap(_) => "tap",
         UiCommand::LongPress(_) => "long-press",
         UiCommand::Drag(_) => "drag",
+        UiCommand::Pinch(_) => "pinch",
         UiCommand::Flow(_) => "flow",
         UiCommand::Text(_) => "text",
         UiCommand::Clear(_) => "clear",
