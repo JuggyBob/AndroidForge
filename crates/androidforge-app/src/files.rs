@@ -28,7 +28,23 @@ pub struct AppFileTransfer {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefsDump {
+    pub name: String,
+    pub xml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppStateDump {
+    pub package: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefs: Vec<PrefsDump>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datastore_files: Vec<String>,
+}
+
 pub struct AppFiles {
     pub adb: AdbClient,
 }
@@ -318,6 +334,74 @@ impl AppFiles {
             remote_sha256: None,
             remote_hash_verified: false,
             notes,
+        })
+    }
+
+    /// Dump debuggable app-private state listings for diagnostics: shared_prefs
+    /// XML contents plus database/datastore file names (no parsing of either).
+    pub async fn dump_state(&self, serial: &str, package: &str) -> Result<AppStateDump> {
+        self.require_debuggable(serial, package).await?;
+        let list_dir = |dir: String| {
+            let adb = self.adb.clone();
+            let serial_owned = serial.to_string();
+            let package_owned = package.to_string();
+            async move {
+                let output = adb
+                    .shell_args(
+                        &serial_owned,
+                        &["run-as".to_string(), package_owned, "ls".to_string(), dir],
+                        Some(Duration::from_secs(20)),
+                        Some(256 * 1024),
+                    )
+                    .await;
+                match output {
+                    Ok(o) => o
+                        .stdout_text()
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>(),
+                    Err(_) => Vec::new(),
+                }
+            }
+        };
+        let pref_names = list_dir("shared_prefs".to_string()).await;
+        let mut prefs = Vec::new();
+        for name in pref_names {
+            if name.contains('/') || !name.ends_with(".xml") {
+                continue;
+            }
+            let output = self
+                .adb
+                .shell_args(
+                    serial,
+                    &[
+                        "run-as".to_string(),
+                        package.to_string(),
+                        "cat".to_string(),
+                        format!("shared_prefs/{name}"),
+                    ],
+                    Some(Duration::from_secs(20)),
+                    Some(256 * 1024),
+                )
+                .await;
+            if let Ok(output) = output {
+                prefs.push(PrefsDump {
+                    name,
+                    xml: output.stdout_text(),
+                });
+            }
+            if prefs.len() >= 20 {
+                break;
+            }
+        }
+        let databases = list_dir("databases".to_string()).await;
+        let datastore_files = list_dir("files/datastore".to_string()).await;
+        Ok(AppStateDump {
+            package: package.to_string(),
+            prefs,
+            databases,
+            datastore_files,
         })
     }
 

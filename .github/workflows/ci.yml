@@ -132,13 +132,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tools catalog failed" }
           if ($catalog.PSObject.Properties.Name -contains 'result') { $catalog = $catalog.result }
           $commands = @($catalog.commands).Count
-          if ($commands -ne 230) { throw "CLI catalog has $commands commands, expected 230" }
+          if ($commands -ne 245) { throw "CLI catalog has $commands commands, expected 245" }
 
           $tools = & $cli tools schema --format mcp --json | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw "tools schema failed" }
           if ($tools.PSObject.Properties.Name -contains 'result') { $tools = $tools.result }
           $toolCount = @($tools.tools).Count
-          if ($toolCount -ne 232) { throw "MCP schema has $toolCount tools, expected 232" }
+          if ($toolCount -ne 247) { throw "MCP schema has $toolCount tools, expected 247" }
 
           $schemas = @(Get-ChildItem crates/androidforge-schemas/schema -Filter *.json).Count
           if ($schemas -ne 41) { throw "crates/androidforge-schemas/schema has $schemas JSON files, expected 41" }

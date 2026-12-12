@@ -484,6 +484,8 @@ pub struct ScenarioRunOptions {
     pub dry_run: bool,
     pub consent: ScenarioConsent,
     pub trace: bool,
+    /// Fail steps during which new crash/ANR events appear in logcat.
+    pub watch_crashes: bool,
 }
 
 /// Context passed to the executor for a single step attempt.

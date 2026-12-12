@@ -627,7 +627,7 @@ fn compact_observation(value: &mut Value, plan: OutputPlan) {
     if truncated {
         object.insert("context_truncated".to_string(), json!(true));
     }
-    let (_, truncated) = compact_node_list(
+    let (scrollable_total, truncated) = compact_node_list(
         object,
         "scrollable",
         if brief {
@@ -638,6 +638,9 @@ fn compact_observation(value: &mut Value, plan: OutputPlan) {
         brief,
         max_text,
     );
+    object
+        .entry("scrollable_total")
+        .or_insert_with(|| json!(scrollable_total));
     if truncated {
         object.insert("scrollable_truncated".to_string(), json!(true));
     }

@@ -87,11 +87,25 @@ impl NodeExpectation {
             .iter()
             .find(|candidate| candidate.path == self.path)
         else {
+            // Re-resolve by core identity when exactly one visible node still
+            // matches it (class/package/resource/text/description/editable).
+            // Ambiguous or absent matches stay fail-closed stale errors.
+            let candidates: Vec<&UiNode> = hierarchy
+                .nodes
+                .iter()
+                .filter(|candidate| candidate.visible() && self.matches_core(candidate))
+                .collect();
+            if candidates.len() == 1 {
+                let node = candidates[0];
+                self.validate(node, hierarchy, mode)?;
+                return Ok(node);
+            }
             return Err(ForgeError::new(
                 ErrorCode::ElementRefStale,
                 format!(
-                    "element reference target path '{}' no longer exists",
-                    self.path
+                    "element reference target path '{}' no longer exists{}.",
+                    self.path,
+                    if candidates.len() > 1 { format!(" and its identity now matches {} visible elements, so re-resolution is ambiguous", candidates.len()) } else { String::new() }
                 ),
             )
             .with_suggestion(

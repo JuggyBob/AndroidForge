@@ -137,6 +137,20 @@ pub struct IntentSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeepLinkLanding {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    pub foreground: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntentOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
@@ -703,6 +717,60 @@ impl AppManager {
             pid: None,
             foreground,
             foreground_app,
+            warnings,
+        })
+    }
+
+    /// Open a deep link (VIEW intent) and report where the device actually landed.
+    pub async fn open_deep_link(
+        &self,
+        serial: &str,
+        uri: &str,
+        expected_package: Option<&str>,
+    ) -> Result<DeepLinkLanding> {
+        let spec = IntentSpec {
+            package: expected_package.map(str::to_string),
+            component: None,
+            action: Some("android.intent.action.VIEW".to_string()),
+            data: Some(uri.to_string()),
+            mime_type: None,
+            categories: Vec::new(),
+            extras: Vec::new(),
+            flags: Vec::new(),
+            receiver_permission: None,
+            asynchronous: false,
+            wait: true,
+            force_stop: false,
+            wake: true,
+        };
+        let launched = self.start_intent(serial, &spec).await?;
+        let mut warnings = launched.warnings.clone();
+        let mut focus = launched.foreground_app.clone();
+        if let Some(expected) = expected_package {
+            let started = Instant::now();
+            while started.elapsed() < self.launch_timeout {
+                if focus.as_ref().is_some_and(|app| app.package == expected) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                focus = self.adb.current_focus(serial).await.or(focus);
+            }
+        }
+        let (package, activity) = match &focus {
+            Some(app) => (Some(app.package.clone()), app.activity.clone()),
+            None => (None, None),
+        };
+        if focus.is_none() {
+            warnings.push(
+                "no foreground window could be determined after opening the deep link".to_string(),
+            );
+        }
+        Ok(DeepLinkLanding {
+            uri: uri.to_string(),
+            requested_package: expected_package.map(str::to_string),
+            package,
+            activity,
+            foreground: focus.is_some(),
             warnings,
         })
     }

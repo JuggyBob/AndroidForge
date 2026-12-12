@@ -235,6 +235,37 @@ impl ProcessError {
     }
 }
 
+static RECORDED_COMMANDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static RECORD_COMMANDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enable recording of every spawned command line (see drain_recorded_commands).
+pub fn set_record_commands(enabled: bool) {
+    RECORD_COMMANDS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Take the recorded command lines (oldest first), clearing the buffer.
+pub fn drain_recorded_commands() -> Vec<String> {
+    RECORDED_COMMANDS
+        .lock()
+        .map(|mut commands| std::mem::take(&mut *commands))
+        .unwrap_or_default()
+}
+
+fn record_command(spec: &CommandSpec, command_line: &str) {
+    if !RECORD_COMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // Never echo pairing codes or other one-time secrets into envelopes.
+    if spec.args.first().is_some_and(|arg| arg == "pair") {
+        return;
+    }
+    if let Ok(mut commands) = RECORDED_COMMANDS.lock()
+        && commands.len() < 200
+    {
+        commands.push(command_line.chars().take(500).collect());
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Runner {
     trace: bool,
@@ -253,6 +284,7 @@ impl Runner {
         let trace = self.trace || spec.trace;
         let started = Instant::now();
         let command_line = display_command(&spec.program, &spec.args);
+        record_command(&spec, &command_line);
 
         if trace {
             eprintln!(

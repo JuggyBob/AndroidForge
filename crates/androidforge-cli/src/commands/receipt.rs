@@ -501,6 +501,8 @@ mod tests {
                 right: bounds.2,
                 bottom: bounds.3,
             },
+            width: bounds.2 - bounds.0,
+            height: bounds.3 - bounds.1,
             clickable,
             long_clickable: false,
             enabled: true,
@@ -551,7 +553,9 @@ mod tests {
             semantics_total: 0,
             semantics_truncated: false,
             scrollable: Vec::new(),
+            scrollable_total: 0,
             visible_text: Vec::new(),
+            visible_text_total: 0,
             nodes: None,
             hierarchy: ObservationHierarchyMeta {
                 package: Some(package.to_string()),

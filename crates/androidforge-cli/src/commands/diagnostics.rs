@@ -3,11 +3,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use androidforge_core::error::{ErrorCode, ForgeError, Result};
-use androidforge_core::model::ArtifactRef;
+use androidforge_core::model::{ArtifactRef, Device};
 use androidforge_core::output::CommandSuccess;
 use androidforge_core::redact::Redactor;
 use androidforge_core::retry::ReadOnlyOperation;
 use androidforge_core::run::{RunContext, clear_active_run, set_active_run};
+use androidforge_core::session::Session;
 use androidforge_core::util::{
     now_rfc3339, parse_duration, read_json, sha256_hex, write_atomic, write_json_atomic,
 };
@@ -28,8 +29,8 @@ use crate::cli::{
     BaselineCommand, BaselineCompareArgs, BaselineSaveArgs, CaptureAssertColorArgs, CaptureCommand,
     CaptureContrastArgs, CaptureFrameArgs, CaptureLaunchArgs, CaptureScreenshotArgs,
     DiagnosticsCollectArgs, DiagnosticsCommand, DiagnosticsFramesArgs, DiagnosticsPerformanceArgs,
-    LogcatCommand, LogcatPeekArgs, LogcatQueryArgs, LogcatStartArgs, LogcatTailArgs,
-    LogcatWatchArgs, RecordCommand, RecordStartArgs,
+    LogcatCommand, LogcatPeekArgs, LogcatPollArgs, LogcatQueryArgs, LogcatStartArgs,
+    LogcatTailArgs, LogcatWatchArgs, RecordCommand, RecordExtractArgs, RecordStartArgs,
 };
 use crate::commands::common::{self, success};
 use crate::context::{CliContext, Risk};
@@ -211,6 +212,9 @@ async fn record(ctx: &CliContext, command: &RecordCommand) -> Result<CommandSucc
     match command {
         RecordCommand::Start(args) => record_start(ctx, &session, &device, &recorder, args).await,
         RecordCommand::Stop => record_stop(ctx, &session, &recorder).await,
+        RecordCommand::ExtractFrames(args) => {
+            record_extract_frames(ctx, &session, &device, args).await
+        }
         RecordCommand::Status => {
             let result = recorder.status(&session.id, &device.serial).await?;
             let human = match &result.recording {
@@ -232,6 +236,42 @@ async fn record(ctx: &CliContext, command: &RecordCommand) -> Result<CommandSucc
             .with_device(device.serial))
         }
     }
+}
+
+async fn record_extract_frames(
+    ctx: &CliContext,
+    session: &Session,
+    device: &Device,
+    args: &RecordExtractArgs,
+) -> Result<CommandSuccess> {
+    let ffmpeg = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).find_map(|dir| { let candidate = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }); candidate.is_file().then_some(candidate) })).ok_or_else(|| ForgeError::new(ErrorCode::ToolNotFound, "ffmpeg was not found on PATH").with_suggestion("Install ffmpeg to extract frames from recordings, or use `capture record stop` artifacts directly."))?;
+    let input = if args.input.is_absolute() {
+        args.input.clone()
+    } else {
+        ctx.paths.project_root.join(&args.input)
+    };
+    if !input.is_file() {
+        return Err(ForgeError::new(
+            ErrorCode::FileNotFound,
+            format!("recording not found: {}", input.display()),
+        ));
+    }
+    let fps = args.fps;
+    let max_frames = args.max_frames;
+    let serial = device.serial.clone();
+    execute_in_run!(ctx, "capture.record.extract-frames", Some("record extract-frames"), Some(session), Some(device), true, |run| async {
+        let frames_dir = run.dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).map_err(|error| ForgeError::new(ErrorCode::ArtifactWriteFailed, format!("could not create frames dir: {error}")))?;
+        let pattern = frames_dir.join("frame-%04d.png");
+        let spec = androidforge_process::CommandSpec::new(ffmpeg.to_string_lossy().into_owned()).args(["-y".to_string(), "-i".to_string(), input.to_string_lossy().into_owned(), "-vf".to_string(), format!("fps={fps}"), pattern.to_string_lossy().into_owned()]).timeout(Duration::from_secs(300)).hide_window(true).trace(ctx.trace);
+        let output = androidforge_process::Runner::new(ctx.trace).run(spec).await.map_err(ForgeError::from)?;
+        if !output.success { return Err(ForgeError::new(ErrorCode::CommandFailed, "ffmpeg frame extraction failed").with_context_string("stderr", output.stderr_text().chars().take(2000).collect::<String>())); }
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&frames_dir).map_err(|error| ForgeError::new(ErrorCode::ArtifactWriteFailed, format!("could not list extracted frames: {error}")))?.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))).collect();
+        files.sort(); files.truncate(max_frames.max(1));
+        let mut artifacts = Vec::new();
+        for file in &files { let rel = format!("frames/{}", file.file_name().unwrap_or_default().to_string_lossy()); let bytes = std::fs::read(file).map_err(|error| ForgeError::new(ErrorCode::ArtifactWriteFailed, format!("could not read frame {}: {error}", file.display())))?; artifacts.push(run.write_binary_artifact(&rel, "frame", Some("Extracted recording frame"), &bytes)?); }
+        Ok(success("capture.record.extract-frames", serde_json::json!({"input": input.to_string_lossy(), "fps": fps, "frame_count": artifacts.len(), "frames": artifacts}), format!("Extracted {} frame(s) at {fps} fps\n", artifacts.len())).with_session(session.id.clone()).with_device(serial.clone()))
+    }).await
 }
 
 async fn record_start(
@@ -1934,6 +1974,7 @@ async fn logcat(ctx: &CliContext, command: &LogcatCommand) -> Result<CommandSucc
     match command {
         LogcatCommand::Tail(args) => logcat_tail(ctx, args).await,
         LogcatCommand::Peek(args) => logcat_peek(ctx, args).await,
+        LogcatCommand::Poll(args) => logcat_poll(ctx, args).await,
         LogcatCommand::Query(args) => logcat_query(ctx, args).await,
         LogcatCommand::Watch(_) => Err(ForgeError::new(
             ErrorCode::UnsupportedOperation,
@@ -2040,6 +2081,44 @@ async fn logcat_tail(ctx: &CliContext, args: &LogcatTailArgs) -> Result<CommandS
         },
     )
     .await
+}
+
+async fn logcat_poll(ctx: &CliContext, args: &LogcatPollArgs) -> Result<CommandSuccess> {
+    let session = ctx.load_session(true)?;
+    let device = ctx.resolve_device(session.as_ref()).await?;
+    let window = args.lines.clamp(1, 20_000);
+    let peek = collect_logcat_peek(
+        &ctx.adb()?,
+        &device.serial,
+        args.package.as_deref(),
+        Some(window),
+        None,
+        args.level.as_deref(),
+        None,
+    )
+    .await?;
+    let total = peek.line_count;
+    let reset = args.cursor > total;
+    let start = if reset {
+        0
+    } else {
+        args.cursor.min(peek.lines.len())
+    };
+    let redactor = logcat_redactor(ctx, &args.redact_patterns);
+    let delta: Vec<String> = peek
+        .lines
+        .iter()
+        .skip(start)
+        .map(|line| match &redactor {
+            Some(r) => r.redact(line),
+            None => line.clone(),
+        })
+        .collect();
+    let mut notes = peek.notes.clone();
+    if reset {
+        notes.push(format!("cursor {cursor} is beyond the current {total}-line window (buffer rotated or window changed); returned the full window", cursor = args.cursor));
+    }
+    Ok(success("diagnostics.logcat.poll", serde_json::json!({"lines": delta, "line_count": delta.len(), "cursor": args.cursor, "next_cursor": total, "total_lines": total, "window_lines": peek.line_count, "buffer_reset": reset, "truncated": peek.truncated, "captured_at": peek.captured_at, "notes": notes}), format!("Logcat delta: {} new line(s) (cursor {} -> {})\n", delta.len(), args.cursor, total)).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(device.serial.clone()))
 }
 
 async fn logcat_peek(ctx: &CliContext, args: &LogcatPeekArgs) -> Result<CommandSuccess> {

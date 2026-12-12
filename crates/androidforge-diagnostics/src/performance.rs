@@ -95,6 +95,17 @@ pub struct JankMeasurement {
     pub window_end_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_deadline_ms: Option<f64>,
+    /// Per-frame `framestats` row count (structured, not scrape-yourself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framestats_frames: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framestats_worst_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framestats_p95_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framestats_over_16ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framestats_over_33ms: Option<u64>,
 }
 
 impl Default for JankMeasurement {
@@ -116,6 +127,11 @@ impl Default for JankMeasurement {
             window_start_ms: None,
             window_end_ms: None,
             frame_deadline_ms: None,
+            framestats_frames: None,
+            framestats_worst_ms: None,
+            framestats_p95_ms: None,
+            framestats_over_16ms: None,
+            framestats_over_33ms: None,
         }
     }
 }
@@ -558,6 +574,40 @@ pub async fn collect_performance(
                 &output,
                 2500,
             ));
+            match shell(
+                adb,
+                serial,
+                &[
+                    "dumpsys".to_string(),
+                    "gfxinfo".to_string(),
+                    package.to_string(),
+                    "framestats".to_string(),
+                ],
+                options.timeout,
+            )
+            .await
+            {
+                Ok(fs_output) => {
+                    let summary = parse_framestats(&fs_output.text);
+                    if summary.frames > 0 {
+                        jank.framestats_frames = Some(summary.frames);
+                        jank.framestats_worst_ms = Some(summary.worst_ms);
+                        jank.framestats_p95_ms = Some(summary.p95_ms);
+                        jank.framestats_over_16ms = Some(summary.over_16ms);
+                        jank.framestats_over_33ms = Some(summary.over_33ms);
+                    }
+                    commands.push(command(
+                        "gfxinfo_framestats",
+                        &format!("dumpsys gfxinfo {package} framestats"),
+                        &fs_output,
+                        200,
+                    ));
+                }
+                Err(error) => warnings.push(format!(
+                    "could not read gfxinfo framestats: {}",
+                    error.message()
+                )),
+            }
             if let Some(reason) = &jank.unknown_reason {
                 warnings.push(format!("jank metrics are unknown: {reason}"));
             }
@@ -811,6 +861,50 @@ pub fn parse_am_start(text: &str) -> StartupMeasurement {
     }
     measurement
 }
+/// Parse `dumpsys gfxinfo <pkg> framestats` CSV rows into structured
+/// per-frame totals. Frame duration is FrameCompleted - IntendedVsync (ns).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FramestatsSummary {
+    pub frames: u64,
+    pub worst_ms: f64,
+    pub p95_ms: f64,
+    pub over_16ms: u64,
+    pub over_33ms: u64,
+}
+pub fn parse_framestats(text: &str) -> FramestatsSummary {
+    let mut durations_ms: Vec<f64> = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.trim().split(',').collect();
+        if cols.len() < 15 {
+            continue;
+        }
+        let intended: i64 = match cols[2].trim().parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let completed: i64 = match cols[14].trim().parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if intended <= 0 || completed <= intended {
+            continue;
+        }
+        durations_ms.push((completed - intended) as f64 / 1_000_000.0);
+    }
+    if durations_ms.is_empty() {
+        return FramestatsSummary::default();
+    }
+    durations_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pick = |pct: f64| durations_ms[((durations_ms.len() as f64 - 1.0) * pct).round() as usize];
+    FramestatsSummary {
+        frames: durations_ms.len() as u64,
+        worst_ms: durations_ms[durations_ms.len() - 1],
+        p95_ms: pick(0.95),
+        over_16ms: durations_ms.iter().filter(|d| **d > 16.7).count() as u64,
+        over_33ms: durations_ms.iter().filter(|d| **d > 33.4).count() as u64,
+    }
+}
+
 pub fn parse_gfxinfo(text: &str) -> JankMeasurement {
     parse_gfxinfo_with(text, DEFAULT_MIN_FRAMES)
 }

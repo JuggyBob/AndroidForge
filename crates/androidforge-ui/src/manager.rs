@@ -29,6 +29,9 @@ pub struct TapResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_size: Option<(u32, u32)>,
     pub rotation: Option<i32>,
+    /// Tap-to-first-painted-frame latency when paint measurement was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +261,11 @@ pub struct UiManager {
     /// When true, dumps are checked against the current foreground package
     /// and a persistent mismatch is E_HIERARCHY_STALE instead of a stale tree.
     pub verify_hierarchy_freshness: bool,
+    /// Per-character typing delay in ms (IME-cadence mode). `None`/0 sends
+    /// the whole string in one `input text` invocation.
+    pub text_cadence_ms: Option<u64>,
+    /// Measure tap-to-paint latency via gfxinfo framestats when obtaining TapResults.
+    pub measure_paint_latency: bool,
 }
 
 impl UiManager {
@@ -278,11 +286,23 @@ impl UiManager {
             text_verify,
             allow_non_clickable: false,
             verify_hierarchy_freshness: false,
+            text_cadence_ms: None,
+            measure_paint_latency: false,
         }
     }
 
     pub fn with_allow_non_clickable(mut self, allow: bool) -> Self {
         self.allow_non_clickable = allow;
+        self
+    }
+
+    pub fn with_measure_paint_latency(mut self, measure: bool) -> Self {
+        self.measure_paint_latency = measure;
+        self
+    }
+
+    pub fn with_text_cadence_ms(mut self, cadence_ms: Option<u64>) -> Self {
+        self.text_cadence_ms = cadence_ms.filter(|ms| *ms > 0);
         self
     }
 
@@ -732,6 +752,7 @@ impl UiManager {
             ancestor: ancestor.map(|node| UiMatch::from_node(hierarchy, 0, node)),
             display_size: display,
             rotation: hierarchy.rotation,
+            paint_latency_ms: None,
         })
     }
 
@@ -972,7 +993,23 @@ impl UiManager {
                 .device(serial.to_string())
         })?;
         let mut output_notes = Vec::new();
-        if !text.is_empty() {
+        if !text.is_empty() && self.text_cadence_ms.is_some_and(|ms| ms > 0) {
+            // IME-cadence mode: one input invocation per character with a
+            // human-like pause, for fields that react to composition cadence
+            // or drop bulk-injected text.
+            let cadence = Duration::from_millis(self.text_cadence_ms.unwrap_or(0));
+            for ch in text.chars() {
+                let char_encoded = escape_input_text(&ch.to_string()).map_err(|message| {
+                    ForgeError::new(ErrorCode::InvalidArgument, message).device(serial.to_string())
+                })?;
+                let output = self.adb.input_text(serial, &char_encoded).await?;
+                let stderr = output.stderr_text();
+                if !stderr.trim().is_empty() {
+                    output_notes.push(format!("input text stderr: {}", stderr.trim()));
+                }
+                tokio::time::sleep(cadence).await;
+            }
+        } else if !text.is_empty() {
             let output = self.adb.input_text(serial, &encoded).await?;
             let stderr = output.stderr_text();
             if !stderr.trim().is_empty() {
@@ -1903,6 +1940,70 @@ impl UiManager {
         }
     }
 
+    async fn uptime_ns(&self, serial: &str) -> Option<u128> {
+        let output = self
+            .adb
+            .shell_args(
+                serial,
+                &["cat".to_string(), "/proc/uptime".to_string()],
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .ok()?;
+        output
+            .stdout_text()
+            .split_whitespace()
+            .next()?
+            .parse::<f64>()
+            .ok()
+            .map(|secs| (secs * 1_000_000_000.0) as u128)
+    }
+
+    async fn paint_latency_after(
+        &self,
+        serial: &str,
+        package: &str,
+        tap_uptime_ns: u128,
+    ) -> Option<u64> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(output) = self
+                .adb
+                .shell_args(
+                    serial,
+                    &[
+                        "dumpsys".to_string(),
+                        "gfxinfo".to_string(),
+                        package.to_string(),
+                        "framestats".to_string(),
+                    ],
+                    Some(Duration::from_secs(10)),
+                    Some(4 * 1024 * 1024),
+                )
+                .await
+            {
+                let mut best: Option<u128> = None;
+                for line in output.stdout_text().lines() {
+                    let cols: Vec<&str> = line.trim().split(',').collect();
+                    if cols.len() < 15 {
+                        continue;
+                    }
+                    if let Ok(completed) = cols[14].trim().parse::<u128>()
+                        && completed > tap_uptime_ns
+                    {
+                        best = Some(best.map_or(completed, |current| current.min(completed)));
+                    }
+                }
+                if let Some(frame_completed) = best {
+                    return Some(((frame_completed - tap_uptime_ns) / 1_000_000) as u64);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        None
+    }
+
     async fn tap_selection(&self, serial: &str, selection: Selection) -> Result<TapResult> {
         let hierarchy = &selection.hierarchy;
         let node = selection.selected_node();
@@ -1923,7 +2024,25 @@ impl UiManager {
             .with_suggestion("Wait until the control is enabled or inspect the screen state.")
             .device(serial.to_string()));
         }
+        let tap_uptime_ns = if self.measure_paint_latency {
+            self.uptime_ns(serial).await
+        } else {
+            None
+        };
         self.adb.input_tap(serial, x as u32, y as u32).await?;
+        let paint_latency_ms = match tap_uptime_ns {
+            Some(mark) => {
+                let package = target
+                    .package
+                    .clone()
+                    .or_else(|| hierarchy.package_name.clone());
+                match package {
+                    Some(pkg) => self.paint_latency_after(serial, &pkg, mark).await,
+                    None => None,
+                }
+            }
+            None => None,
+        };
         Ok(TapResult {
             matched: UiMatch::from_node(hierarchy, 0, node),
             tap_x: x,
@@ -1932,6 +2051,7 @@ impl UiManager {
             ancestor: ancestor.map(|node| UiMatch::from_node(hierarchy, 0, node)),
             display_size: display,
             rotation: hierarchy.rotation,
+            paint_latency_ms,
         })
     }
 

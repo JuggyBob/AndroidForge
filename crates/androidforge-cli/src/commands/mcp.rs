@@ -701,6 +701,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "focus_first": {"type": "boolean", "description": "Tap the selector target first so it gains focus before typing."},
                 "clear": {"type": "boolean"},
                 "hide_keyboard": {"type": "boolean"},
+                "cadence_ms": {"type": "integer", "minimum": 0, "description": "Per-character typing delay in ms (IME-cadence mode); omit for bulk input."},
                 "allow_physical_input": {"type": "boolean", "description": "Explicit physical-device input confirmation (--allow-physical-input)."},
                 "allow_physical_data": {"type": "boolean", "description": "Explicit physical-device data confirmation (--allow-physical-data)."},
                 "allow_physical_mutation": {"type": "boolean", "description": "Explicit physical-device mutation confirmation (--allow-physical-mutation)."},
@@ -721,6 +722,37 @@ pub fn tool_definitions() -> Vec<Value> {
                 "confirm": {"type": "boolean", "description": "Required unless dry_run is true."},
             }),
             &["session"],
+        ),
+    ));
+    tools.push(tool(
+        "androidforge_ui_flow",
+        "Execute an atomic tap/wait/assert/text/scroll/screenshot sequence server-side in one call. Steps: [{action, text|content_desc|resource_id|test_tag|class|role|index, value, direction, keycodes, timeout_secs}]. Stops at the first failing step with per-step results.",
+        schema(
+            json!({
+                "steps": {"type": "array", "items": {"type": "object", "additionalProperties": true}, "description": "Ordered flow steps."},
+                "session": {"type": "string"},
+                "project": {"type": "string"},
+                "allow_physical_input": {"type": "boolean"},
+                "allow_physical_mutation": {"type": "boolean"},
+                "failure_profile": {"type": "string", "enum": ["compact", "full"]},
+                "no_failure_capture": {"type": "boolean"},
+                "echo_commands": {"type": "boolean"},
+            }),
+            &["steps", "session"],
+        ),
+    ));
+    tools.push(tool(
+        "androidforge_ui_diff",
+        "Compare a previous observation token with a fresh (or stored) observation: added/removed/modified nodes.",
+        schema(
+            json!({
+                "from_token": {"type": "string", "description": "Previous observation token."},
+                "to_token": {"type": "string", "description": "Target observation token; omit for a fresh capture."},
+                "full": {"type": "boolean", "description": "Include up to 100 changed nodes instead of 12."},
+                "session": {"type": "string"},
+                "project": {"type": "string"},
+            }),
+            &["from_token", "session"],
         ),
     ));
     tools.push(tool(
@@ -1432,6 +1464,7 @@ fn is_stripped_global(key: &str) -> bool {
             | "adb_port"
             | "failure_profile"
             | "no_failure_capture"
+            | "echo_commands"
     )
 }
 
@@ -1464,6 +1497,7 @@ fn generated_tool(command: &crate::commands::catalog::CatalogCommand) -> Value {
     }
     properties.insert("failure_profile".to_string(), json!({"type": "string", "enum": ["compact", "full"], "description": "Failure-evidence profile on error (maps to --failure-profile)."}));
     properties.insert("no_failure_capture".to_string(), json!({"type": "boolean", "description": "Skip failure-evidence capture on error (maps to --no-failure-capture)."}));
+    properties.insert("echo_commands".to_string(), json!({"type": "boolean", "description": "Include exact executed command lines in the envelope (maps to --echo-commands)."}));
     if command.safety != "read-only" {
         properties.insert(
             "confirm".to_string(),
@@ -1835,6 +1869,30 @@ fn call_tool(id: Value, params: &Value) -> Value {
             if let Ok(value) = serde_json::from_str::<Value>(stdout.trim()) {
                 result["structuredContent"] = value;
             }
+            // Screenshot tools also return the image inline so vision-capable
+            // clients avoid a filesystem round-trip (#22 follow-up).
+            if success
+                && matches!(
+                    name,
+                    "androidforge_capture_screenshot" | "androidforge_ui_screenshot"
+                )
+            {
+                if let Ok(value) = serde_json::from_str::<Value>(stdout.trim()) {
+                    let path = value["result"]["artifact"]["absolute_path"]
+                        .as_str()
+                        .or_else(|| value["result"]["local_path"].as_str());
+                    if let Some(path) = path {
+                        if let Ok(bytes) = std::fs::read(path) {
+                            if bytes.len() <= 8 * 1024 * 1024 {
+                                use base64::Engine as _;
+                                if let Some(content) = result["content"].as_array_mut() {
+                                    content.push(json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "mimeType": "image/png"}));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             result_response(id, result)
         }
         Err(message) => result_response(
@@ -2123,6 +2181,9 @@ fn push_global(argv: &mut Vec<String>, arguments: &Value) {
     if arg_bool(arguments, "no_failure_capture") {
         argv.push("--no-failure-capture".to_string());
     }
+    if arg_bool(arguments, "echo_commands") {
+        argv.push("--echo-commands".to_string());
+    }
 }
 
 /// Forward explicit per-call physical-device confirmations. Called only by
@@ -2369,6 +2430,31 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
                 }
             }
         }
+        "androidforge_ui_flow" => {
+            let steps = arguments
+                .get("steps")
+                .ok_or_else(|| "androidforge_ui_flow requires steps".to_string())?;
+            argv.extend(["ui".to_string(), "flow".to_string(), "--json".to_string()]);
+            push_global(&mut argv, arguments);
+            push_physical_globals(&mut argv, arguments);
+            argv.push("--steps".to_string());
+            argv.push(steps.to_string());
+        }
+        "androidforge_ui_diff" => {
+            let from = arg_str(arguments, "from_token")
+                .ok_or_else(|| "androidforge_ui_diff requires from_token".to_string())?;
+            argv.extend(["ui".to_string(), "diff".to_string(), "--json".to_string()]);
+            push_global(&mut argv, arguments);
+            argv.push("--from".to_string());
+            argv.push(from);
+            if let Some(to) = arg_str(arguments, "to_token") {
+                argv.push("--to".to_string());
+                argv.push(to);
+            }
+            if arg_bool(arguments, "full") {
+                argv.push("--full".to_string());
+            }
+        }
         "androidforge_ui_text" => {
             // value is the string to type. text is a selector matcher when
             // value is present; for legacy callers text alone is the value
@@ -2392,6 +2478,10 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
             push_selector_inner(&mut argv, arguments, has_value_field);
             if arg_bool(arguments, "focus_first") {
                 argv.push("--focus-first".to_string());
+            }
+            if let Some(cadence) = arguments.get("cadence_ms").and_then(Value::as_u64) {
+                argv.push("--cadence-ms".to_string());
+                argv.push(cadence.to_string());
             }
         }
         "androidforge_ui_dismiss_overlays" => {

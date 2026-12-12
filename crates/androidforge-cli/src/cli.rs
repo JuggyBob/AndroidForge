@@ -56,6 +56,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub trace: bool,
 
+    /// Include the exact external command lines executed in the JSON envelope (`commands_run`).
+    #[arg(long = "echo-commands", global = true)]
+    pub echo_commands: bool,
+
     /// Print the planned operation without changing device or project state.
     #[arg(long, global = true)]
     pub dry_run: bool,
@@ -961,6 +965,82 @@ pub enum DevicesCommand {
         #[command(subcommand)]
         command: DeviceInputCommand,
     },
+    /// Emulator sensor controls (list/get/set) via the emulator console.
+    Sensors(DevicesSensorsArgs),
+    /// Device clock: show or set time/timezone.
+    Clock {
+        #[command(subcommand)]
+        command: DevicesClockCommand,
+    },
+    /// Network conditioning: status, airplane mode, emulator speed/delay profiles.
+    Network {
+        #[command(subcommand)]
+        command: DevicesNetworkCommand,
+    },
+    /// Clipboard get/set via the Android clipboard service.
+    Clipboard {
+        #[command(subcommand)]
+        command: DevicesClipboardCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct DevicesSensorsArgs {
+    /// List sensors instead of setting one.
+    #[arg(long)]
+    pub list: bool,
+    /// Sensor name (for example acceleration, magnetic-field). Required unless --list.
+    pub name: Option<String>,
+    /// Value to set (for example `0:0:9.8` for acceleration). Omit to read.
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DevicesClockCommand {
+    Show,
+    Set(DevicesClockSetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DevicesClockSetArgs {
+    /// Local time `YYYY-MM-DD HH:MM:SS` (device shell `date -s`; needs a writable clock).
+    pub time: String,
+    /// IANA timezone name to set first, for example Europe/Berlin.
+    #[arg(long)]
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DevicesNetworkCommand {
+    Status,
+    /// Set airplane mode on or off.
+    Airplane(DevicesNetworkAirplaneArgs),
+    /// Emulator network speed profile (gsm, edge, umts, lte, full, ...).
+    Speed(DevicesNetworkProfileArgs),
+    /// Emulator network delay in milliseconds.
+    Delay(DevicesNetworkProfileArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DevicesNetworkAirplaneArgs {
+    /// `on` or `off`.
+    pub mode: String,
+}
+
+#[derive(Debug, Args)]
+pub struct DevicesNetworkProfileArgs {
+    pub value: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DevicesClipboardCommand {
+    Get,
+    Set(DevicesClipboardSetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DevicesClipboardSetArgs {
+    pub text: String,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -1155,6 +1235,8 @@ pub enum AppCommand {
     ClearData(AppPackageArgs),
     #[command(alias = "l")]
     Launch(AppLaunchArgs),
+    /// Open a deep link (VIEW intent) and assert where it lands.
+    OpenUri(AppOpenUriArgs),
     /// Send a broadcast intent.
     Broadcast(AppBroadcastArgs),
     /// Start or stop a service intent.
@@ -1170,6 +1252,8 @@ pub enum AppCommand {
     DataRestore(AppDataArgs),
     /// Verify the live installed APK against a local APK without installing.
     VerifyInstalled(AppVerifyInstalledArgs),
+    /// Dump app-private state listings (shared_prefs XML, database/datastore names). Debuggable apps only.
+    StateDump(AppPackageArgs),
     /// Export, import, reset or seed application-private data.
     Data {
         #[command(subcommand)]
@@ -1287,6 +1371,21 @@ pub struct AppLaunchArgs {
     pub force_stop: bool,
     #[arg(long)]
     pub no_wake: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AppOpenUriArgs {
+    /// URI to open (for example `myapp://settings/profile`).
+    pub uri: String,
+    /// Package the intent is restricted to, if any.
+    #[arg(long)]
+    pub package: Option<String>,
+    /// Fail unless this package is foreground after landing.
+    #[arg(long = "expect-package")]
+    pub expect_package: Option<String>,
+    /// Fail unless this activity is foreground after landing (substring match).
+    #[arg(long = "expect-activity")]
+    pub expect_activity: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1583,6 +1682,8 @@ pub enum UiCommand {
     LongPress(UiTapArgs),
     /// Perform a press-move-release drag with optional holds and mid-gesture capture.
     Drag(UiDragArgs),
+    /// Execute an atomic sequence of UI steps in one invocation (tap/wait/assert/text/scroll/screenshot/...). Steps are a JSON array via --steps or --steps-file.
+    Flow(UiFlowArgs),
     Text(UiTextArgs),
     Clear(UiSelectorArgs),
     #[command(alias = "w")]
@@ -1590,6 +1691,8 @@ pub enum UiCommand {
     Assert(UiWaitArgs),
     /// Read the current bounds of a semantic UI element. Read-only.
     Bounds(UiBoundsArgs),
+    /// Screenshot cropped to a semantic UI element's bounds.
+    Screenshot(UiSelectorArgs),
     /// Assert the bottom edge (`bottom_y`) of a semantic UI element. Read-only.
     AssertBounds(UiAssertBoundsArgs),
     /// Assert that text is not present.
@@ -1752,6 +1855,9 @@ pub struct UiTapArgs {
     /// E_ELEMENT_NOT_ACTIONABLE instead of silently doing nothing.
     #[arg(long)]
     pub allow_non_clickable: bool,
+    /// Measure tap-to-first-painted-frame latency via gfxinfo framestats.
+    #[arg(long = "measure-paint")]
+    pub measure_paint: bool,
     /// Fast transient-UI path: resolve and tap once, with no receipt, no
     /// postconditions and no failure bundle. For overlays that vanish in
     /// seconds; cannot combine with --receipt or effect verification.
@@ -1822,6 +1928,16 @@ pub struct UiAssertNoTextArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct UiFlowArgs {
+    /// Inline JSON array of steps, e.g. `[{\"action\":\"tap\",\"text\":\"Save\"},{\"action\":\"wait_text\",\"text\":\"Done\"}]`.
+    #[arg(long)]
+    pub steps: Option<String>,
+    /// Path to a JSON file containing the steps array.
+    #[arg(long = "steps-file")]
+    pub steps_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 pub struct UiTextArgs {
     #[arg(value_name = "TEXT")]
     pub value: String,
@@ -1831,6 +1947,10 @@ pub struct UiTextArgs {
     pub clear: bool,
     #[arg(long)]
     pub hide_keyboard: bool,
+    /// Type one character at a time with this delay in milliseconds between
+    /// keystrokes (IME-cadence mode for fields that drop bulk input).
+    #[arg(long = "cadence-ms")]
+    pub cadence_ms: Option<u64>,
     #[arg(long)]
     pub no_verify: bool,
     /// Tap the selector target first so it gains focus before typing. With
@@ -1993,6 +2113,8 @@ pub struct UiBackArgs {
 }
 
 #[derive(Debug, Args)]
+/// Keycodes are passed to Android `input keyevent`: symbolic `KEYCODE_*`
+/// names (e.g. KEYCODE_VOLUME_UP, KEYCODE_ENTER) and numeric codes both work.
 pub struct UiKeyEventArgs {
     pub keycodes: Vec<String>,
 }
@@ -2203,6 +2325,20 @@ pub enum RecordCommand {
     Start(RecordStartArgs),
     Stop,
     Status,
+    /// Extract PNG frames from a recording with ffmpeg (host-side).
+    ExtractFrames(RecordExtractArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RecordExtractArgs {
+    /// Recording MP4 to extract frames from.
+    pub input: std::path::PathBuf,
+    /// Frames per second to sample (default 2).
+    #[arg(long, default_value_t = 2.0)]
+    pub fps: f64,
+    /// Maximum frames to extract (default 200).
+    #[arg(long, default_value_t = 200)]
+    pub max_frames: usize,
 }
 
 #[derive(Debug, Args)]
@@ -2360,11 +2496,35 @@ pub enum LogcatCommand {
     Peek(LogcatPeekArgs),
     /// Read a bounded window and return structured filtered records.
     Query(LogcatQueryArgs),
+    /// Delta-poll logcat: return only lines after a cursor from a prior poll.
+    Poll(LogcatPollArgs),
     /// Stream log records, crashes and ANRs as NDJSON.
     Watch(LogcatWatchArgs),
     Start(LogcatStartArgs),
     Stop,
     Status,
+}
+
+#[derive(Debug, Args)]
+pub struct LogcatPollArgs {
+    /// Line cursor from a previous poll (0 = from the start of the window).
+    #[arg(long, default_value_t = 0)]
+    pub cursor: usize,
+    /// Keep the package's process logs plus lines that mention the package name.
+    #[arg(long)]
+    pub package: Option<String>,
+    /// Window size to poll within (newest N lines of the buffer).
+    #[arg(long, default_value_t = 20000)]
+    pub lines: usize,
+    /// Minimum Android log priority: verbose, debug, info, warn, error, fatal.
+    #[arg(long)]
+    pub level: Option<String>,
+    /// Literal token prefixes to redact before output. Repeatable.
+    #[arg(long, value_delimiter = ',')]
+    pub redact_patterns: Vec<String>,
+    /// Bounded retries for transient read failures (0-5).
+    #[arg(long, default_value_t = 0)]
+    pub retries: u32,
 }
 
 #[derive(Debug, Args)]
@@ -2853,6 +3013,9 @@ pub struct ScenarioRunArgs {
     /// Override the manifest's repeat count for this run.
     #[arg(long)]
     pub repeat: Option<u32>,
+    /// Fail any step during which new crash/ANR events appear in logcat.
+    #[arg(long = "watch-crashes")]
+    pub watch_crashes: bool,
 }
 
 #[derive(Debug, Args)]

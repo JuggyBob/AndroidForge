@@ -41,6 +41,9 @@ pub struct Envelope {
     pub error: Option<crate::error::ErrorBody>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<ArtifactRef>,
+    /// Exact external command lines executed, only when echo was requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands_run: Vec<String>,
     pub duration_ms: u64,
 }
 
@@ -54,6 +57,8 @@ pub struct CommandSuccess {
     pub result: Value,
     pub human: String,
     pub artifacts: Vec<ArtifactRef>,
+    /// Exact external command lines executed (populated only on request).
+    pub commands_run: Vec<String>,
     pub session_id: Option<String>,
     pub device_serial: Option<String>,
     pub run_id: Option<String>,
@@ -76,6 +81,7 @@ impl CommandSuccess {
             result,
             human: human.into(),
             artifacts: Vec::new(),
+            commands_run: Vec::new(),
             session_id: None,
             device_serial: None,
             run_id: None,
@@ -303,6 +309,7 @@ pub fn emit_success(options: OutputOptions, success: &CommandSuccess) -> Result<
             result: Some(result),
             error: None,
             artifacts: success.artifacts.clone(),
+            commands_run: success.commands_run.clone(),
             duration_ms: success.duration_ms,
         };
         if options.jsonl {
@@ -379,6 +386,7 @@ pub fn emit_error(
             result: None,
             error: Some(body),
             artifacts: error.body().artifacts.clone(),
+            commands_run: Vec::new(),
             duration_ms,
         };
         // NDJSON mode minifies every line, including error envelopes emitted
@@ -569,6 +577,7 @@ mod tests {
             result: Some(serde_json::json!({"count": 0})),
             error: None,
             artifacts: Vec::new(),
+            commands_run: Vec::new(),
             duration_ms: 12,
         };
         let json = serde_json::to_value(envelope).unwrap();
@@ -598,6 +607,7 @@ mod tests {
             result: Some(success.result.clone()),
             error: None,
             artifacts: Vec::new(),
+            commands_run: Vec::new(),
             duration_ms: 10,
         };
         let json = serde_json::to_value(envelope).unwrap();

@@ -166,6 +166,7 @@ pub async fn run(cli: &Cli, args: &ScenarioRunArgs) -> Result<CommandSuccess> {
             allow_device_mutation,
         },
         trace: cli.trace,
+        watch_crashes: args.watch_crashes,
     };
 
     // Create one run up front so every audited step can append to it. Nested
@@ -189,6 +190,7 @@ pub async fn run(cli: &Cli, args: &ScenarioRunArgs) -> Result<CommandSuccess> {
         device: &device,
         serial: &serial,
         run_id: &run_id,
+        watch_crashes: args.watch_crashes,
     };
     let result = match run_scenario(&manifest, &options, &executor).await {
         Ok(result) => result,
@@ -314,6 +316,7 @@ struct CliExecutor<'a> {
     device: &'a Device,
     serial: &'a str,
     run_id: &'a str,
+    watch_crashes: bool,
 }
 
 impl CliExecutor<'_> {
@@ -715,6 +718,27 @@ impl CliExecutor<'_> {
     }
 }
 
+impl CliExecutor<'_> {
+    async fn crash_event_count(&self) -> Option<u64> {
+        let adb = self.ctx.adb().ok()?;
+        let output = adb
+            .shell_args(
+                self.serial,
+                &[
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "logcat -b events -d 2>/dev/null | grep -cE 'am_crash|am_anr' || true"
+                        .to_string(),
+                ],
+                Some(std::time::Duration::from_secs(15)),
+                Some(64 * 1024),
+            )
+            .await
+            .ok()?;
+        output.stdout_text().trim().parse::<u64>().ok()
+    }
+}
+
 impl ScenarioExecutor for CliExecutor<'_> {
     fn execute<'a>(
         &'a self,
@@ -723,7 +747,25 @@ impl ScenarioExecutor for CliExecutor<'_> {
     ) -> Pin<Box<dyn Future<Output = Result<StepOutcome>> + Send + 'a>> {
         Box::pin(async move {
             let started = Instant::now();
-            let (outcome, artifacts, details) = self.dispatch(step).await;
+            let crashes_before = if self.watch_crashes {
+                self.crash_event_count().await
+            } else {
+                None
+            };
+            let (mut outcome, artifacts, details) = self.dispatch(step).await;
+            if self.watch_crashes
+                && let (Some(before), Some(after)) =
+                    (crashes_before, self.crash_event_count().await)
+                && after > before
+                && outcome.as_ref().is_ok_and(|o| o.passed)
+            {
+                outcome = Err(ForgeError::new(
+                    androidforge_core::error::ErrorCode::UiAssertionFailed,
+                    format!(
+                        "crash/ANR events increased during this step ({before} -> {after} in logcat events)"
+                    ),
+                ));
+            }
             let recording = self.record_step(step, context, &outcome, artifacts, details);
             match outcome {
                 Ok(mut outcome) => {

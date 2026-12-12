@@ -18,7 +18,7 @@ pub use diff::{
     APK_DIFF_SCHEMA_VERSION, ApkDiff, Equivalence, FieldComparison, FieldStatus,
     InstalledApkIdentity, compare, inspect_installed,
 };
-pub use files::{AppFileTransfer, AppFiles};
+pub use files::{AppFileTransfer, AppFiles, AppStateDump, PrefsDump};
 pub use install::{InstallOptions, InstallResult, InstalledPackage, SignatureDiagnosis};
 pub use package::{
     AppLaunch, AppManager, AppStateExpectation, AppStates, IntentExtra, IntentOutput, IntentSpec,

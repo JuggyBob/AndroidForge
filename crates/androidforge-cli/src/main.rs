@@ -230,8 +230,14 @@ async fn run() -> i32 {
         }
         output = output.with_fields(keys);
     }
+    if cli.echo_commands {
+        androidforge_process::set_record_commands(true);
+    }
     match commands::execute(&cli).await {
         Ok(mut success) => {
+            if cli.echo_commands {
+                success.commands_run = androidforge_process::drain_recorded_commands();
+            }
             if success.duration_ms == 0 {
                 success.duration_ms = started.elapsed().as_millis() as u64;
             }

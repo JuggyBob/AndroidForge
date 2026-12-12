@@ -73,6 +73,10 @@ pub struct ObservationNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     pub bounds: ObservationBounds,
+    /// Measured node width in pixels (`bounds.right - bounds.left`).
+    pub width: i32,
+    /// Measured node height in pixels (`bounds.bottom - bounds.top`).
+    pub height: i32,
     /// Always present: agents use this to decide whether a node can be tapped.
     #[serde(default)]
     pub clickable: bool,
@@ -163,6 +167,8 @@ impl ObservationNode {
             class: non_empty(&node.class),
             package: non_empty(&node.package),
             bounds: node.bounds.into(),
+            width: node.bounds.right - node.bounds.left,
+            height: node.bounds.bottom - node.bounds.top,
             clickable: node.clickable,
             long_clickable: node.long_clickable,
             enabled: node.enabled,
@@ -289,7 +295,12 @@ pub struct Observation {
     #[serde(default)]
     pub scrollable: Vec<ObservationNode>,
     #[serde(default)]
+    pub scrollable_total: usize,
+    #[serde(default)]
     pub visible_text: Vec<String>,
+    /// Total distinct visible labels before the 32-item cap.
+    #[serde(default)]
+    pub visible_text_total: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<ObservationNode>>,
     pub hierarchy: ObservationHierarchyMeta,
@@ -1217,6 +1228,7 @@ async fn collect_observation_scoped(
         .collect::<Vec<_>>();
     visible_text.sort();
     visible_text.dedup();
+    let visible_text_total = visible_text.len();
     visible_text.truncate(32);
     let actionable_total = actionable.len();
     let context_total = context.len();
@@ -1284,7 +1296,9 @@ async fn collect_observation_scoped(
         semantics,
         semantics_total,
         semantics_truncated,
+        scrollable_total: scrollable.len(),
         scrollable,
+        visible_text_total,
         visible_text,
         nodes: include_nodes.then(|| {
             hierarchy
@@ -1884,6 +1898,8 @@ mod tests {
             test_tag: None,
             class: Some("android.widget.Button".to_string()),
             package: Some("com.example".to_string()),
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
             bounds: rect,
             clickable: true,
             long_clickable: false,
@@ -1931,7 +1947,9 @@ mod tests {
             semantics_total: 0,
             semantics_truncated: false,
             scrollable: Vec::new(),
+            scrollable_total: 0,
             visible_text: Vec::new(),
+            visible_text_total: 0,
             nodes: None,
             hierarchy: ObservationHierarchyMeta {
                 package: Some("com.example".to_string()),

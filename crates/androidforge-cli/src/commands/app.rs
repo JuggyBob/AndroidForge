@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{
     ApkVerifyArgs, AppBroadcastArgs, AppCommand, AppDataArgs, AppDataCommand, AppDataExportArgs,
-    AppDataResetArgs, AppDataSeedArgs, AppInstallArgs, AppLaunchArgs, AppListArgs, AppPackageArgs,
-    AppServiceArgs, AppStatusArgs, AppUninstallArgs, AppVerifyInstalledArgs, Cli,
+    AppDataResetArgs, AppDataSeedArgs, AppInstallArgs, AppLaunchArgs, AppListArgs, AppOpenUriArgs,
+    AppPackageArgs, AppServiceArgs, AppStatusArgs, AppUninstallArgs, AppVerifyInstalledArgs, Cli,
 };
 use crate::commands::common::success;
 use crate::context::{CliContext, Risk};
@@ -28,6 +28,8 @@ pub async fn app(cli: &Cli, ctx: &CliContext, command: &AppCommand) -> Result<Co
         AppCommand::ClearData(args) => clear_data(ctx, args).await,
         AppCommand::Launch(args) => launch(ctx, args).await,
         AppCommand::Broadcast(args) => broadcast(ctx, args).await,
+        AppCommand::OpenUri(args) => open_uri(ctx, args).await,
+        AppCommand::StateDump(args) => state_dump(ctx, args).await,
         AppCommand::Service(args) => service(ctx, args).await,
         AppCommand::ForceStop(args) => force_stop(ctx, args).await,
         AppCommand::Kill(args) => kill(ctx, args).await,
@@ -2274,6 +2276,66 @@ fn broadcast_spec(args: &AppBroadcastArgs) -> Result<IntentSpec> {
         force_stop: false,
         wake: false,
     })
+}
+
+async fn state_dump(ctx: &CliContext, args: &AppPackageArgs) -> Result<CommandSuccess> {
+    let session = ctx.load_session(true)?;
+    let device = ctx.resolve_device(session.as_ref()).await?;
+    let package = ctx.package_or_config(Some(&args.package))?;
+    if ctx.dry_run {
+        return Ok(plan(
+            "app.state-dump",
+            &device.serial,
+            session.as_ref(),
+            format!("Would dump app state for {package} on {}\n", device.serial),
+        ));
+    }
+    ctx.ensure_risk_allowed(&device, Risk::Data, "dumping app-private state")?;
+    let serial = device.serial.clone();
+    execute_in_run!(ctx, "app.state-dump", Some("app state-dump"), session.as_ref(), Some(&device), true, |run| async {
+        let app = ctx.app_manager()?;
+        let files = androidforge_app::AppFiles::new(app.adb.clone());
+        let dump = files.dump_state(&serial, &package).await?;
+        let mut artifacts = Vec::new();
+        for pref in &dump.prefs { artifacts.push(run.write_text_artifact(&format!("state/shared_prefs/{}", pref.name), "prefs_dump", Some("Shared preferences XML"), &pref.xml)?); }
+        Ok(success("app.state-dump", serde_json::json!({"package": dump.package, "prefs": dump.prefs.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "databases": dump.databases, "datastore_files": dump.datastore_files, "artifacts": artifacts}), format!("App state for {}: {} prefs file(s)\n", package, dump.prefs.len())).with_device(serial.clone()))
+    }).await
+}
+
+async fn open_uri(ctx: &CliContext, args: &AppOpenUriArgs) -> Result<CommandSuccess> {
+    let session = ctx.load_session(true)?;
+    let device = ctx.resolve_device(session.as_ref()).await?;
+    let expected_package = args.expect_package.clone().or_else(|| args.package.clone());
+    if ctx.dry_run {
+        return Ok(plan(
+            "app.open-uri",
+            &device.serial,
+            session.as_ref(),
+            format!("Would open deep link {} on {}\n", args.uri, device.serial),
+        ));
+    }
+    ctx.ensure_risk_allowed(&device, Risk::AppControl, "opening a deep link")?;
+    let uri = args.uri.clone();
+    let expect_package = expected_package.clone();
+    let expect_activity = args.expect_activity.clone();
+    let serial = device.serial.clone();
+    execute_in_run!(ctx, "app.open-uri", Some("app open-uri"), session.as_ref(), Some(&device), true, |_run| async {
+        let app = ctx.app_manager()?;
+        let landing = app.open_deep_link(&serial, &uri, expect_package.as_deref()).await?;
+        if let Some(expected) = &expect_package {
+            if landing.package.as_deref() != Some(expected.as_str()) {
+                return Err(ForgeError::new(ErrorCode::UiAssertionFailed, format!("deep link landed on {:?}, expected package {expected}", landing.package)).with_context("landing", serde_json::to_value(&landing).unwrap_or(serde_json::Value::Null)).device(serial.clone()));
+            }
+        }
+        if let Some(expected_activity) = &expect_activity {
+            let landed_activity = landing.activity.clone().unwrap_or_default();
+            if !landed_activity.contains(expected_activity) {
+                return Err(ForgeError::new(ErrorCode::UiAssertionFailed, format!("deep link landed on activity '{landed_activity}', expected containing '{expected_activity}'")).with_context("landing", serde_json::to_value(&landing).unwrap_or(serde_json::Value::Null)).device(serial.clone()));
+            }
+        }
+        Ok(success("app.open-uri", serde_json::to_value(&landing)?, format!("Opened {uri}: package={} activity={}\n", landing.package.as_deref().unwrap_or("unknown"), landing.activity.as_deref().unwrap_or("unknown"))).with_device(serial.clone()))
+    })
+    .await
 }
 
 async fn broadcast(ctx: &CliContext, args: &AppBroadcastArgs) -> Result<CommandSuccess> {

@@ -9,11 +9,13 @@ use std::io::Cursor;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
+use serde_json::json;
+
 use crate::cli::{
     PostconditionArgs, SelectorArgs, UiAssertBoundsArgs, UiAssertNoTextArgs, UiAuditA11yArgs,
-    UiBoundsArgs, UiCommand, UiDismissOverlaysArgs, UiDragArgs, UiDumpArgs, UiInspectArgs,
-    UiKeyEventArgs, UiScrollArgs, UiScrollToArgs, UiSelectorArgs, UiSettleArgs, UiSwipeArgs,
-    UiTextArgs, UiWaitArgs,
+    UiBoundsArgs, UiCommand, UiDismissOverlaysArgs, UiDragArgs, UiDumpArgs, UiFlowArgs,
+    UiInspectArgs, UiKeyEventArgs, UiScrollArgs, UiScrollToArgs, UiSelectorArgs, UiSettleArgs,
+    UiSwipeArgs, UiTextArgs, UiWaitArgs,
 };
 use crate::commands::common::{require_selector, success};
 use crate::commands::observation;
@@ -29,6 +31,7 @@ fn ui_input_operation(command: &UiCommand) -> Option<&'static str> {
         UiCommand::Tap(_) => Some("tapping the screen"),
         UiCommand::LongPress(_) => Some("long-pressing the screen"),
         UiCommand::Drag(_) => Some("dragging on the screen"),
+        UiCommand::Flow(_) => Some("running a UI flow"),
         UiCommand::Text(_) => Some("typing text into a field"),
         UiCommand::Clear(_) => Some("clearing text in a field"),
         UiCommand::Scroll(_) | UiCommand::ScrollTo(_) => Some("scrolling the screen"),
@@ -222,7 +225,7 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
                             .or(resolved.node.resource_id.as_deref())
                             .unwrap_or("referenced element")
                             .to_string();
-                        let ui = ctx.ui_manager()?.with_allow_non_clickable(args.allow_non_clickable);
+                        let ui = ctx.ui_manager()?.with_allow_non_clickable(args.allow_non_clickable).with_measure_paint_latency(args.measure_paint);
                         if receipt_requested {
                             let mut builder = receipt::ReceiptBuilder::new(
                                 "tap",
@@ -1112,6 +1115,7 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
         }
         UiCommand::Drag(args) => drag(ctx, session.as_ref(), &device, args).await,
         UiCommand::Text(args) => text(ctx, session.as_ref(), &device, args).await,
+        UiCommand::Flow(args) => flow(ctx, session.as_ref(), &device, args).await,
         UiCommand::Clear(args) => clear(ctx, session.as_ref(), &device, args).await,
         UiCommand::DismissOverlays(args) => {
             dismiss_overlays(ctx, session.as_ref(), &device, args).await
@@ -1127,6 +1131,9 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
             .await
         }
         UiCommand::Bounds(args) => bounds(ctx, session.as_ref(), &device, args).await,
+        UiCommand::Screenshot(args) => {
+            screenshot_element(ctx, session.as_ref(), &device, args).await
+        }
         UiCommand::AssertBounds(args) => assert_bounds(ctx, session.as_ref(), &device, args).await,
         UiCommand::AssertNoText(args) => assert_no_text(ctx, session.as_ref(), &device, args).await,
         UiCommand::Settle(args) => settle(ctx, session.as_ref(), &device, args).await,
@@ -1706,6 +1713,7 @@ async fn tap_or_ocr(
                 ancestor: None,
                 display_size: None,
                 rotation: None,
+                paint_latency_ms: None,
             })
         }
         Err(error) => Err(error),
@@ -1888,6 +1896,145 @@ async fn clear(
     )
     .await
 }
+#[derive(Debug, Clone, serde::Deserialize)]
+struct FlowStep {
+    action: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    contains: Option<String>,
+    #[serde(default)]
+    content_desc: Option<String>,
+    #[serde(default)]
+    resource_id: Option<String>,
+    #[serde(default)]
+    test_tag: Option<String>,
+    #[serde(default)]
+    class: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    keycodes: Vec<String>,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default)]
+    x2: Option<i32>,
+    #[serde(default)]
+    y2: Option<i32>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+impl FlowStep {
+    fn selector(&self) -> androidforge_ui::Selector {
+        androidforge_ui::Selector {
+            text: self.text.clone(),
+            text_contains: self.contains.clone(),
+            content_desc: self.content_desc.clone(),
+            resource_id: self.resource_id.clone().or_else(|| self.test_tag.clone()),
+            class: self.class.clone(),
+            role: self.role.clone(),
+            index: self.index,
+            ..Default::default()
+        }
+    }
+    fn has_selector(&self) -> bool {
+        self.text.is_some()
+            || self.contains.is_some()
+            || self.content_desc.is_some()
+            || self.resource_id.is_some()
+            || self.test_tag.is_some()
+            || self.class.is_some()
+            || self.role.is_some()
+            || self.index.is_some()
+    }
+}
+
+async fn flow(
+    ctx: &CliContext,
+    session: Option<&Session>,
+    device: &androidforge_core::model::Device,
+    args: &UiFlowArgs,
+) -> Result<CommandSuccess> {
+    let raw = match (&args.steps, &args.steps_file) {
+        (Some(steps), None) => steps.clone(),
+        (None, Some(file)) => std::fs::read_to_string(file).map_err(|error| {
+            ForgeError::new(
+                ErrorCode::FileNotFound,
+                format!("could not read steps file {}: {error}", file.display()),
+            )
+        })?,
+        (Some(_), Some(_)) => {
+            return Err(ForgeError::invalid_argument(
+                "ui flow accepts either --steps or --steps-file, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(ForgeError::invalid_argument(
+                "ui flow requires --steps <json> or --steps-file <path>",
+            ));
+        }
+    };
+    let steps: Vec<FlowStep> = serde_json::from_str(&raw).map_err(|error| {
+        ForgeError::invalid_argument(format!("ui flow steps are not a JSON array: {error}"))
+    })?;
+    if steps.is_empty() {
+        return Err(ForgeError::invalid_argument(
+            "ui flow requires at least one step",
+        ));
+    }
+    let serial = device.serial.clone();
+    execute_in_run!(ctx, "ui.flow", Some("ui flow"), session, Some(device), true, |run| async {
+        let ui = ctx.ui_manager()?;
+        let adb = ctx.adb()?;
+        let mut results: Vec<serde_json::Value> = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let started = Instant::now();
+            let selector = step.selector();
+            let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(15));
+            let outcome: Result<serde_json::Value> = async {
+                match step.action.as_str() {
+                    "tap" => Ok(serde_json::to_value(ui.tap(&serial, &selector).await?)?),
+                    "long_press" => Ok(serde_json::to_value(ui.long_press(&serial, &selector).await?)?),
+                    "text" => { let value = step.value.clone().ok_or_else(|| ForgeError::invalid_argument(format!("flow step {index} (text) requires \"value\"")))?; Ok(serde_json::to_value(ui.text(&serial, &value, step.has_selector().then_some(&selector), step.clear, false).await?)?) }
+                    "wait_text" => Ok(serde_json::to_value(ui.wait(&serial, &selector, timeout, false).await?)?),
+                    "assert_text" => Ok(serde_json::to_value(ui.assert(&serial, &selector, timeout, false).await?)?),
+                    "assert_absent" => Ok(serde_json::to_value(ui.wait(&serial, &selector, timeout, true).await?)?),
+                    "scroll" => Ok(serde_json::to_value(ui.scroll(&serial, step.direction.as_deref().unwrap_or("down"), step.has_selector().then_some(&selector)).await?)?),
+                    "swipe" => { let (x, y, x2, y2) = (step.x.ok_or_else(|| ForgeError::invalid_argument(format!("flow step {index} (swipe) requires x/y/x2/y2")))?, step.y.unwrap_or(0), step.x2.unwrap_or(0), step.y2.unwrap_or(0)); Ok(serde_json::to_value(ui.swipe(&serial, x, y, x2, y2, 300).await?)?) }
+                    "back" => Ok(serde_json::to_value(ui.back(&serial, false).await?)?),
+                    "home" => Ok(serde_json::to_value(ui.home(&serial).await?)?),
+                    "keyevent" => { let mut last = None; for code in &step.keycodes { last = Some(serde_json::to_value(ui.keyevent(&serial, code).await?)?); } Ok(last.unwrap_or(serde_json::Value::Null)) }
+                    "observe" => { let hierarchy = ui.dump(&serial).await?; let labels: Vec<String> = hierarchy.nodes.iter().filter(|n| n.visible()).filter_map(|n| n.text.clone().or_else(|| n.content_desc.clone())).take(16).collect(); Ok(json!({"node_count": hierarchy.nodes.len(), "visible_text": labels, "package": hierarchy.package_name})) }
+                    "screenshot" => { let shot = androidforge_diagnostics::capture_screenshot(&adb, &serial, run, Some(&format!("flow-step-{index}")), Duration::from_secs(30)).await?; Ok(serde_json::to_value(&shot.artifact)?) }
+                    "settle" => Ok(serde_json::to_value(ui.settle(&serial, timeout).await?)?),
+                    other => Err(ForgeError::invalid_argument(format!("unknown flow action '{other}' at step {index}; supported: tap, long_press, text, wait_text, assert_text, assert_absent, scroll, swipe, back, home, keyevent, observe, screenshot, settle"))),
+                }
+            }.await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            match outcome {
+                Ok(detail) => results.push(json!({"index": index, "action": step.action, "ok": true, "duration_ms": duration_ms, "result": detail})),
+                Err(error) => {
+                    results.push(json!({"index": index, "action": step.action, "ok": false, "duration_ms": duration_ms, "error": error.message()}));
+                    return Err(error.with_context("flow_steps", serde_json::Value::from(results)).with_context("failed_step_index", json!(index)));
+                }
+            }
+        }
+        Ok(success("ui.flow", json!({"steps": results, "completed": results.len()}), format!("Flow completed {} step(s)\n", results.len())).with_optional_session(session_id(session)).with_device(serial.clone()))
+    })
+    .await
+}
+
 async fn text(
     ctx: &CliContext,
     session: Option<&Session>,
@@ -1948,6 +2095,7 @@ async fn text(
         |_run| async {
             let mut ui = ctx.ui_manager()?;
             ui.text_verify = !args.no_verify;
+            ui = ui.with_text_cadence_ms(args.cadence_ms);
             if receipt_requested {
                 let Some(session) = session else {
                     return Err(ForgeError::new(
@@ -2505,6 +2653,108 @@ fn assert_bounds_relation(args: &UiAssertBoundsArgs) -> Result<(BoundsRelation, 
 ///
 /// No input is dispatched and no physical-mutation gate is consulted: this is
 /// a single hierarchy read through [`UiManager::bounds`].
+async fn screenshot_element(
+    ctx: &CliContext,
+    session: Option<&Session>,
+    device: &androidforge_core::model::Device,
+    args: &UiSelectorArgs,
+) -> Result<CommandSuccess> {
+    reject_ref_for("ui screenshot", &args.selector)?;
+    let selector = require_selector(&args.selector)?;
+    let serial = device.serial.clone();
+    let description = selector.describe();
+    execute_in_run!(ctx, "ui.screenshot", Some("ui screenshot"), session, Some(device), true, |run| async {
+        let ui = ctx.ui_manager()?;
+        let hierarchy = ui.dump(&serial).await?;
+        let selection = androidforge_ui::select(hierarchy, &selector)?;
+        let node = selection.selected_node().clone();
+        let adb = ctx.adb()?;
+        let timeout = Duration::from_secs(ctx.config.file.timeouts.screenshot_secs);
+        let full = androidforge_diagnostics::capture_screenshot(&adb, &serial, run, Some("element-source"), timeout).await?;
+        let bytes = std::fs::read(&full.local_path).map_err(|error| ForgeError::new(ErrorCode::ArtifactWriteFailed, format!("could not read source screenshot: {error}")))?;
+        let cropped = crop_png(&bytes, node.bounds)?;
+        let rel = format!("screenshots/element-{}.png", androidforge_core::util::short_id());
+        let artifact = run.write_binary_artifact(&rel, "screenshot", Some("Element screenshot"), &cropped)?;
+        Ok(success("ui.screenshot", serde_json::json!({"artifact": artifact, "source_artifact": full.artifact, "selector": description, "bounds": node.bounds, "width": node.bounds.right - node.bounds.left, "height": node.bounds.bottom - node.bounds.top}), format!("Element screenshot for {description}: {}x{}\n", node.bounds.right - node.bounds.left, node.bounds.bottom - node.bounds.top)).with_optional_session(session_id(session)).with_device(serial.clone()))
+    })
+    .await
+}
+
+fn crop_png(bytes: &[u8], rect: androidforge_ui::Rect) -> Result<Vec<u8>> {
+    use androidforge_core::error::ErrorCode;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(|error| {
+        ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!("could not decode screenshot PNG: {error}"),
+        )
+    })?;
+    let mut buffer = vec![
+        0u8;
+        reader.output_buffer_size().ok_or_else(|| ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            "screenshot PNG has no resolvable frame size"
+        ))?
+    ];
+    let info = reader.next_frame(&mut buffer).map_err(|error| {
+        ForgeError::new(
+            ErrorCode::ArtifactWriteFailed,
+            format!("could not decode screenshot frame: {error}"),
+        )
+    })?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(ForgeError::new(
+            ErrorCode::UnsupportedOperation,
+            "element screenshot supports 8-bit PNG captures only",
+        ));
+    }
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1usize,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Indexed => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgba => 4,
+    };
+    let width = info.width as i32;
+    let height = info.height as i32;
+    let left = rect.left.clamp(0, width);
+    let top = rect.top.clamp(0, height);
+    let right = rect.right.clamp(left, width);
+    let bottom = rect.bottom.clamp(top, height);
+    if right <= left || bottom <= top {
+        return Err(ForgeError::new(
+            ErrorCode::InvalidArgument,
+            "element bounds are empty after clamping to the screenshot",
+        ));
+    }
+    let stride = info.width as usize * channels;
+    let mut cropped = Vec::new();
+    for row in top..bottom {
+        let start = row as usize * stride + left as usize * channels;
+        cropped.extend_from_slice(&buffer[start..start + (right - left) as usize * channels]);
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, (right - left) as u32, (bottom - top) as u32);
+        encoder.set_color(info.color_type);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|error| {
+            ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                format!("could not encode cropped PNG: {error}"),
+            )
+        })?;
+        writer.write_image_data(&cropped).map_err(|error| {
+            ForgeError::new(
+                ErrorCode::ArtifactWriteFailed,
+                format!("could not encode cropped PNG: {error}"),
+            )
+        })?;
+    }
+    Ok(out)
+}
+
 async fn bounds(
     ctx: &CliContext,
     session: Option<&Session>,

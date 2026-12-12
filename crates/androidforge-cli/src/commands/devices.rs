@@ -21,9 +21,10 @@ use androidforge_emulator::{DevicePrepareOptions, DevicePreparer};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{
-    DevicesCommand, DevicesEndpointArgs, DevicesHealthArgs, DevicesPairArgs, DevicesRemoteCommand,
-    DevicesRemoteStatusArgs, DevicesScenarioArgs, DevicesTagArgs, DevicesTagCommand,
-    DevicesWaitArgs, PrepareArgs,
+    DevicesClipboardCommand, DevicesClockCommand, DevicesCommand, DevicesEndpointArgs,
+    DevicesHealthArgs, DevicesNetworkCommand, DevicesPairArgs, DevicesRemoteCommand,
+    DevicesRemoteStatusArgs, DevicesScenarioArgs, DevicesSensorsArgs, DevicesTagArgs,
+    DevicesTagCommand, DevicesWaitArgs, PrepareArgs,
 };
 use crate::commands::common::{device_human, device_json, prepare_options, success};
 use crate::context::{CliContext, Risk};
@@ -105,6 +106,321 @@ pub async fn devices(ctx: &CliContext, command: &DevicesCommand) -> Result<Comma
         // keeps `devices` (and its `device` alias) on one typed dispatch path.
         DevicesCommand::Shell(args) => crate::commands::device::shell(ctx, args).await,
         DevicesCommand::Input { command } => crate::commands::device::input(ctx, command).await,
+        DevicesCommand::Sensors(args) => sensors(ctx, args).await,
+        DevicesCommand::Clock { command } => clock(ctx, command).await,
+        DevicesCommand::Network { command } => network(ctx, command).await,
+        DevicesCommand::Clipboard { command } => clipboard(ctx, command).await,
+    }
+}
+
+async fn sensors(ctx: &CliContext, args: &DevicesSensorsArgs) -> Result<CommandSuccess> {
+    let session = ctx.load_session(false)?;
+    let device = ctx.resolve_device(session.as_ref()).await?;
+    if !device.serial.starts_with("emulator-") {
+        return Err(ForgeError::new(
+            ErrorCode::UnsupportedOperation,
+            "sensor controls require an emulator (adb emu console)",
+        )
+        .device(device.serial.clone()));
+    }
+    let adb = ctx.adb()?;
+    if args.list {
+        let output = adb
+            .emu(
+                &device.serial,
+                &["sensor".to_string(), "list".to_string()],
+                Some(Duration::from_secs(15)),
+            )
+            .await?;
+        let text = output.combined_text();
+        return Ok(success("devices.sensors", serde_json::json!({"serial": device.serial, "sensors": text.lines().map(str::to_string).collect::<Vec<_>>(), "output": text}), format!("{text}\n")).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(device.serial.clone()));
+    }
+    let name = args.name.clone().ok_or_else(|| {
+        ForgeError::invalid_argument("devices sensors requires a sensor name (or --list)")
+    })?;
+    if let Some(value) = &args.value {
+        ctx.ensure_risk_allowed(&device, Risk::Data, "setting an emulator sensor")?;
+        let output = adb
+            .emu(
+                &device.serial,
+                &[
+                    "sensor".to_string(),
+                    "set".to_string(),
+                    format!("{name}:{value}"),
+                ],
+                Some(Duration::from_secs(15)),
+            )
+            .await?;
+        let text = output.combined_text();
+        Ok(success("devices.sensors", serde_json::json!({"serial": device.serial, "name": name, "value": value, "output": text}), format!("Set sensor {name} to {value}\n")).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(device.serial.clone()))
+    } else {
+        let output = adb
+            .emu(
+                &device.serial,
+                &["sensor".to_string(), "get".to_string(), name.clone()],
+                Some(Duration::from_secs(15)),
+            )
+            .await?;
+        let text = output.combined_text();
+        Ok(success(
+            "devices.sensors",
+            serde_json::json!({"serial": device.serial, "name": name, "output": text}),
+            format!("{text}\n"),
+        )
+        .with_optional_session(session.as_ref().map(|s| s.id.clone()))
+        .with_device(device.serial.clone()))
+    }
+}
+
+async fn clock(ctx: &CliContext, command: &DevicesClockCommand) -> Result<CommandSuccess> {
+    let session = ctx.load_session(false)?;
+    let device = ctx.resolve_device(session.as_ref()).await?;
+    let adb = ctx.adb()?;
+    match command {
+        DevicesClockCommand::Show => {
+            let date = adb
+                .shell(q_device_serial(&device), &["date".to_string()])
+                .await;
+            let date_text = date
+                .as_ref()
+                .map(|o| o.combined_text().trim().to_string())
+                .unwrap_or_default();
+            let tz = adb
+                .shell(
+                    q_device_serial(&device),
+                    &["getprop".to_string(), "persist.sys.timezone".to_string()],
+                )
+                .await;
+            let tz_text = tz
+                .as_ref()
+                .map(|o| o.combined_text().trim().to_string())
+                .unwrap_or_default();
+            let settings_tz = adb
+                .shell(
+                    q_device_serial(&device),
+                    &[
+                        "settings".to_string(),
+                        "get".to_string(),
+                        "system".to_string(),
+                        "time_zone".to_string(),
+                    ],
+                )
+                .await;
+            let settings_tz_text = settings_tz
+                .as_ref()
+                .map(|o| o.combined_text().trim().to_string())
+                .unwrap_or_default();
+            Ok(success("devices.clock.show", serde_json::json!({"serial": device.serial, "date": date_text, "timezone": if settings_tz_text.is_empty() { tz_text } else { settings_tz_text }}), format!("{date_text}\n")).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(device.serial.clone()))
+        }
+        DevicesClockCommand::Set(args) => {
+            ctx.ensure_risk_allowed(&device, Risk::Data, "setting the device clock")?;
+            if let Some(timezone) = &args.timezone {
+                adb.shell(
+                    q_device_serial(&device),
+                    &[
+                        "settings".to_string(),
+                        "put".to_string(),
+                        "system".to_string(),
+                        "time_zone".to_string(),
+                        timezone.clone(),
+                    ],
+                )
+                .await?;
+            }
+            let output = adb
+                .shell(
+                    q_device_serial(&device),
+                    &["date".to_string(), "-s".to_string(), args.time.clone()],
+                )
+                .await?;
+            Ok(success("devices.clock.set", serde_json::json!({"serial": device.serial, "time": args.time, "timezone": args.timezone}), format!("Set device clock to {} (device output: {})\n", args.time, output.combined_text().trim())).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(device.serial.clone()))
+        }
+    }
+}
+
+trait AdbShellExt {
+    async fn shell(
+        &self,
+        serial: &str,
+        args: &[String],
+    ) -> Result<androidforge_process::CommandOutput>;
+}
+impl AdbShellExt for AdbClient {
+    async fn shell(
+        &self,
+        serial: &str,
+        args: &[String],
+    ) -> Result<androidforge_process::CommandOutput> {
+        self.shell_args(serial, args, Some(Duration::from_secs(15)), None)
+            .await
+    }
+}
+
+fn q_device_serial(device: &Device) -> &str {
+    &device.serial
+}
+
+async fn network(ctx: &CliContext, command: &DevicesNetworkCommand) -> Result<CommandSuccess> {
+    let session = ctx.load_session(false)?;
+    let device = ctx.resolve_device(session.as_ref()).await?;
+    let adb = ctx.adb()?;
+    let serial = device.serial.clone();
+    match command {
+        DevicesNetworkCommand::Status => {
+            let airplane = adb
+                .shell_args(
+                    &serial,
+                    &[
+                        "settings".to_string(),
+                        "get".to_string(),
+                        "global".to_string(),
+                        "airplane_mode_on".to_string(),
+                    ],
+                    Some(Duration::from_secs(10)),
+                    None,
+                )
+                .await
+                .map(|o| o.combined_text().trim().to_string())
+                .unwrap_or_default();
+            let wifi = adb
+                .shell_args(
+                    &serial,
+                    &[
+                        "settings".to_string(),
+                        "get".to_string(),
+                        "global".to_string(),
+                        "wifi_on".to_string(),
+                    ],
+                    Some(Duration::from_secs(10)),
+                    None,
+                )
+                .await
+                .map(|o| o.combined_text().trim().to_string())
+                .unwrap_or_default();
+            Ok(success(
+                "devices.network.status",
+                serde_json::json!({"serial": serial, "airplane_mode": airplane, "wifi_on": wifi}),
+                format!("airplane_mode={airplane} wifi_on={wifi}\n"),
+            )
+            .with_optional_session(session.as_ref().map(|s| s.id.clone()))
+            .with_device(serial))
+        }
+        DevicesNetworkCommand::Airplane(args) => {
+            ctx.ensure_risk_allowed(&device, Risk::Network, "toggling airplane mode")?;
+            let on = match args.mode.as_str() {
+                "on" => "1",
+                "off" => "0",
+                other => {
+                    return Err(ForgeError::invalid_argument(format!(
+                        "airplane mode must be on|off, got '{other}'"
+                    )));
+                }
+            };
+            adb.shell_args(
+                &serial,
+                &[
+                    "settings".to_string(),
+                    "put".to_string(),
+                    "global".to_string(),
+                    "airplane_mode_on".to_string(),
+                    on.to_string(),
+                ],
+                Some(Duration::from_secs(15)),
+                None,
+            )
+            .await?;
+            let _ = adb
+                .shell_args(
+                    &serial,
+                    &[
+                        "am".to_string(),
+                        "broadcast".to_string(),
+                        "-a".to_string(),
+                        "android.intent.action.AIRPLANE_MODE".to_string(),
+                    ],
+                    Some(Duration::from_secs(15)),
+                    None,
+                )
+                .await;
+            Ok(success("devices.network.airplane", serde_json::json!({"serial": serial, "airplane_mode_on": on}), format!("Airplane mode {} ({}). Physical devices may ignore the broadcast without system privileges.\n", args.mode, serial)).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(serial))
+        }
+        DevicesNetworkCommand::Speed(args) | DevicesNetworkCommand::Delay(args) => {
+            if !serial.starts_with("emulator-") {
+                return Err(ForgeError::new(
+                    ErrorCode::UnsupportedOperation,
+                    "network speed/delay profiles require an emulator (adb emu network)",
+                )
+                .device(serial.clone()));
+            }
+            ctx.ensure_risk_allowed(&device, Risk::Network, "conditioning emulator network")?;
+            let kind = if matches!(command, DevicesNetworkCommand::Speed(_)) {
+                "speed"
+            } else {
+                "delay"
+            };
+            let output = adb
+                .emu(
+                    &serial,
+                    &["network".to_string(), kind.to_string(), args.value.clone()],
+                    Some(Duration::from_secs(15)),
+                )
+                .await?;
+            Ok(success("devices.network.profile", serde_json::json!({"serial": serial, "kind": kind, "value": args.value, "output": output.combined_text()}), format!("Network {kind} set to {} on {serial}\n", args.value)).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(serial))
+        }
+    }
+}
+
+async fn clipboard(ctx: &CliContext, command: &DevicesClipboardCommand) -> Result<CommandSuccess> {
+    let session = ctx.load_session(false)?;
+    let device = ctx.resolve_device(session.as_ref()).await?;
+    let adb = ctx.adb()?;
+    let serial = device.serial.clone();
+    match command {
+        DevicesClipboardCommand::Get => {
+            let output = adb
+                .shell_args(
+                    &serial,
+                    &[
+                        "cmd".to_string(),
+                        "clipboard".to_string(),
+                        "get".to_string(),
+                    ],
+                    Some(Duration::from_secs(15)),
+                    None,
+                )
+                .await?;
+            let text = output.combined_text();
+            let value = text.trim_end_matches(['\n', '\r']).to_string();
+            Ok(success(
+                "devices.clipboard.get",
+                serde_json::json!({"serial": serial, "text": value}),
+                format!("{value}\n"),
+            )
+            .with_optional_session(session.as_ref().map(|s| s.id.clone()))
+            .with_device(serial))
+        }
+        DevicesClipboardCommand::Set(args) => {
+            ctx.ensure_risk_allowed(&device, Risk::Data, "setting device clipboard")?;
+            adb.shell_args(
+                &serial,
+                &[
+                    "cmd".to_string(),
+                    "clipboard".to_string(),
+                    "set".to_string(),
+                    args.text.clone(),
+                ],
+                Some(Duration::from_secs(15)),
+                None,
+            )
+            .await?;
+            Ok(success(
+                "devices.clipboard.set",
+                serde_json::json!({"serial": serial, "text": args.text}),
+                "Clipboard set.\n".to_string(),
+            )
+            .with_optional_session(session.as_ref().map(|s| s.id.clone()))
+            .with_device(serial))
+        }
     }
 }
 
