@@ -152,21 +152,43 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
     });
-    for (name, path, version_arg) in [
-        ("adb", toolchain.adb.as_ref(), Some("version")),
-        ("emulator", toolchain.emulator.as_ref(), Some("-version")),
-        ("aapt2", toolchain.aapt2.as_ref(), Some("version")),
-        ("java", toolchain.java.as_ref(), Some("-version")),
-        ("maestro", toolchain.maestro.as_ref(), Some("--version")),
-    ] {
-        let info = inspect_tool(
-            name,
-            path,
-            version_arg,
-            cli.trace,
-            toolchain.java.as_deref(),
-        )
-        .await;
+    // Probe tools concurrently: each version probe is an independent
+    // subprocess; sequential probing cost doctor ~1s of pure latency.
+    let probe_specs: [(
+        &'static str,
+        Option<std::path::PathBuf>,
+        Option<&'static str>,
+    ); 5] = [
+        ("adb", toolchain.adb.clone(), Some("version")),
+        ("emulator", toolchain.emulator.clone(), Some("-version")),
+        ("aapt2", toolchain.aapt2.clone(), Some("version")),
+        ("java", toolchain.java.clone(), Some("-version")),
+        ("maestro", toolchain.maestro.clone(), Some("--version")),
+    ];
+    let mut probe_tasks = tokio::task::JoinSet::new();
+    for (index, (name, path, version_arg)) in probe_specs.into_iter().enumerate() {
+        let java_path = toolchain.java.clone();
+        let trace = cli.trace;
+        probe_tasks.spawn(async move {
+            let info = inspect_tool(
+                name,
+                path.as_ref(),
+                version_arg,
+                trace,
+                java_path.as_deref(),
+            )
+            .await;
+            (index, name, info)
+        });
+    }
+    let mut probed: Vec<Option<(&'static str, androidforge_core::model::ToolInfo)>> = vec![None; 5];
+    while let Some(joined) = probe_tasks.join_next().await {
+        if let Ok((index, name, info)) = joined {
+            probed[index] = Some((name, info));
+        }
+    }
+    for entry in probed.into_iter().flatten() {
+        let (name, info) = entry;
         checks.push(Check {
             name: name.to_string(),
             status: if info.available { "ok" } else { "warn" }.to_string(),

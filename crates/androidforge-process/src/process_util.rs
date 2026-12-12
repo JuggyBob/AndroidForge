@@ -3,36 +3,27 @@ use std::time::{Duration, Instant};
 
 /// Return true when a process with the given PID exists.
 ///
-/// This intentionally uses native Windows utilities (`tasklist`) rather than a
-/// remote service or a background daemon.
+/// Windows uses a direct `OpenProcess` query instead of spawning
+/// `tasklist.exe` per call: polling loops and per-session listing used to
+/// pay a process spawn (~15ms) hundreds of times per command.
 pub fn process_exists(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        use std::os::windows::process::CommandExt;
-        let output = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        match output {
-            Ok(output) => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                // CSV row: "image.exe","1234","Console","1","12,345 K"
-                text.lines().any(|line| {
-                    line.split("\",\"")
-                        .nth(1)
-                        .map(|value| value.trim_matches('"') == pid.to_string())
-                        .unwrap_or(false)
-                })
-            }
-            Err(_) => false,
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError},
+            System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // ACCESS_DENIED means the process exists but is not queryable;
+            // INVALID_PARAMETER (87) and friends mean it does not.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
         }
+        unsafe { CloseHandle(handle) };
+        true
     }
     #[cfg(not(windows))]
     {
@@ -48,22 +39,29 @@ pub fn process_image_name(pid: u32) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        use std::os::windows::process::CommandExt;
-        let output = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let line = text.lines().find(|line| !line.trim().is_empty())?;
-        if !line.starts_with('"') {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
             return None;
         }
-        let name = line.split("\",\"").next()?.trim_matches('"').trim();
+        let mut buffer = vec![0u16; 1024];
+        let mut len = buffer.len() as u32;
+        let mut result =
+            unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
+        if result == 0 && len as usize == buffer.len() {
+            buffer.resize(32768, 0);
+            len = buffer.len() as u32;
+            result =
+                unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
+        }
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        if result == 0 {
+            return None;
+        }
+        let full_path = String::from_utf16_lossy(&buffer[..len as usize]);
+        let name = full_path.rsplit(['\\', '/']).next().unwrap_or("").trim();
         (!name.is_empty()).then(|| name.to_string())
     }
     #[cfg(not(windows))]
