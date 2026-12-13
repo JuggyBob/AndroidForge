@@ -714,6 +714,7 @@ pub struct TimelineState {
     /// request loop while run_detail is still loading.
     pub requested_run_id: Option<String>,
     pub loaded_for: Option<String>,
+    pub loading_for: Option<String>,
     pub bundle: Option<crate::models::TimelineBundle>,
     pub load_error: Option<String>,
     /// Absolute index into bundle.events.
@@ -740,6 +741,7 @@ impl Default for TimelineState {
         Self {
             requested_run_id: None,
             loaded_for: None,
+            loading_for: None,
             bundle: None,
             load_error: None,
             selected_event: None,
@@ -777,6 +779,7 @@ impl TimelineState {
 
     pub fn reset_for_run(&mut self) {
         self.loaded_for = None;
+        self.loading_for = None;
         self.bundle = None;
         self.load_error = None;
         self.selected_event = None;
@@ -1051,7 +1054,10 @@ pub enum AppEvent {
     JobPanicked,
     Flaky(std::result::Result<FlakyReport, String>),
     Context(std::result::Result<serde_json::Value, String>),
-    Health(std::result::Result<serde_json::Value, String>),
+    Health {
+        serial: String,
+        result: std::result::Result<serde_json::Value, String>,
+    },
     Wireless(std::result::Result<serde_json::Value, String>),
     Matrix(std::result::Result<serde_json::Value, String>),
     RecurrenceHistory(std::result::Result<serde_json::Value, String>),
@@ -1068,11 +1074,30 @@ pub enum AppEvent {
         request: CleanupRequest,
         result: std::result::Result<Value, String>,
     },
-    Logcat(std::result::Result<LogcatPeek, String>),
-    Frame(std::result::Result<FrameResult, String>),
-    Hierarchy(std::result::Result<UiInspectResult, String>),
-    Performance(std::result::Result<crate::models::PerformanceReport, String>),
-    CliUpdateStaged(std::result::Result<PathBuf, String>),
+    Logcat {
+        session: String,
+        result: std::result::Result<LogcatPeek, String>,
+    },
+    Frame {
+        session: String,
+        result: std::result::Result<FrameResult, String>,
+    },
+    Hierarchy {
+        session: String,
+        result: std::result::Result<UiInspectResult, String>,
+    },
+    Performance {
+        session: String,
+        result: std::result::Result<crate::models::PerformanceReport, String>,
+    },
+    TimelineBundle {
+        key: String,
+        result: std::result::Result<crate::models::TimelineBundle, String>,
+    },
+    CliUpdateStaged {
+        version: String,
+        result: std::result::Result<PathBuf, String>,
+    },
     CliUpdateInstalled(std::result::Result<String, String>),
     SetupTest(std::result::Result<String, String>),
     SetupProject(std::result::Result<String, String>),
@@ -1080,7 +1105,10 @@ pub enum AppEvent {
         label: String,
         result: std::result::Result<String, String>,
     },
-    Explanation(std::result::Result<DiagnosisExplanation, String>),
+    Explanation {
+        run_id: String,
+        result: std::result::Result<DiagnosisExplanation, String>,
+    },
     RepairPlan(std::result::Result<RepairPlan, String>),
     Catalog(std::result::Result<crate::models::CommandCatalog, String>),
     MaestroInstall(std::result::Result<serde_json::Value, String>),

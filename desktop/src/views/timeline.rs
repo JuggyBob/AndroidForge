@@ -36,21 +36,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let run_dir_str = detail.detail.path.path.clone();
     let key = format!("{}|{}", report.run_id, run_dir_str);
 
-    if app.timeline.loaded_for.as_deref() != Some(key.as_str()) {
+    if app.timeline.loaded_for.as_deref() != Some(key.as_str())
+        && app.timeline.loading_for.as_deref() != Some(key.as_str())
+    {
         app.timeline.reset_for_run();
-        let run_dir = Path::new(&run_dir_str);
-        let bundle = evidence::load_timeline_bundle(run_dir, &report);
-        if bundle.events.is_empty() {
-            app.timeline.selected_event = None;
-        } else {
-            app.timeline.selected_event = bundle
-                .events
-                .iter()
-                .position(|e| e.kind == TimelineEventKind::Step);
-        }
-        app.timeline.bundle = Some(bundle);
-        app.timeline.loaded_for = Some(key.clone());
+        app.timeline.loading_for = Some(key.clone());
         app.timeline.requested_run_id = Some(report.run_id.clone());
+        let run_dir = std::path::PathBuf::from(&run_dir_str);
+        let bundle_report = report.clone();
+        let event_key = key.clone();
+        app.spawn_event(ui.ctx(), move || AppEvent::TimelineBundle {
+            key: event_key,
+            result: Ok(evidence::load_timeline_bundle(&run_dir, &bundle_report)),
+        });
+    }
+    if app.timeline.bundle.is_none() {
+        ui.spinner();
+        ui.label("Loading timeline…");
+        if let Some(error) = &app.timeline.load_error {
+            ui.label(error.as_str());
+        }
+        return;
     }
 
     // Locate the selected event (cloned out so later mutable state updates
@@ -1169,6 +1175,17 @@ fn decode_image(
         return Err("Screenshot exceeds the 32 MiB safety limit".to_string());
     }
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let dimensions = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
+    if dimensions.0 > 16384
+        || dimensions.1 > 16384
+        || u64::from(dimensions.0) * u64::from(dimensions.1) > 50_000_000
+    {
+        return Err("Screenshot dimensions exceed the safety limit".to_string());
+    }
     let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
     let image = image.to_rgba8();
     let size = [image.width() as usize, image.height() as usize];

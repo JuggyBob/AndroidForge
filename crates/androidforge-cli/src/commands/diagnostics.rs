@@ -427,7 +427,7 @@ pub async fn diagnostics(ctx: &CliContext, command: &DiagnosticsCommand) -> Resu
     match command {
         DiagnosticsCommand::Collect(args) => collect(ctx, args).await,
         DiagnosticsCommand::App { package } => {
-            collect(
+            let mut result = collect(
                 ctx,
                 &DiagnosticsCollectArgs {
                     package: Some(package.clone()),
@@ -435,7 +435,9 @@ pub async fn diagnostics(ctx: &CliContext, command: &DiagnosticsCommand) -> Resu
                     log_lines: Some(800),
                 },
             )
-            .await
+            .await?;
+            result.command = "diagnostics.app".to_string();
+            Ok(result)
         }
         DiagnosticsCommand::Logcat { command } => logcat(ctx, command).await,
         DiagnosticsCommand::Crashes { package } => crashes(ctx, package).await,
@@ -3081,7 +3083,16 @@ async fn inspect(
         true,
         |run| async {
             let adb = ctx.adb()?;
-            let text = adb.dumpsys(&serial, service).await?;
+            let dumpsys_output = adb
+                .shell_args(
+                    &serial,
+                    &["dumpsys".to_string(), service.to_string()],
+                    Some(std::time::Duration::from_secs(30)),
+                    Some(16 * 1024 * 1024),
+                )
+                .await?;
+            let dumpsys_truncated = dumpsys_output.stdout_truncated;
+            let text = dumpsys_output.stdout_text();
             let artifact = run.write_text_artifact(
                 &format!("diagnostics/{service}.txt"),
                 "dumpsys",
@@ -3096,7 +3107,12 @@ async fn inspect(
                     "path": artifact.path,
                     "bytes": artifact.size_bytes,
                     "preview": preview,
-                    "note": "raw dumpsys output is preserved; structured parsers are used by dedicated commands where available"
+                    "truncated": dumpsys_truncated,
+                    "note": if dumpsys_truncated {
+                        "raw dumpsys output was truncated at the 16 MiB cap; the stored artifact is a prefix of the full dump"
+                    } else {
+                        "raw dumpsys output is preserved; structured parsers are used by dedicated commands where available"
+                    }
                 }),
                 format!("Captured dumpsys {service} to {}\n", artifact.path),
             )

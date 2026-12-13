@@ -202,10 +202,10 @@ impl App {
         }
         self.update.repair_busy = true;
         self.update.repair_message = Some("Downloading and verifying CLI...".to_string());
-        self.spawn_event(ctx, move || {
-            AppEvent::CliUpdateStaged(
-                update::stage_cli_update(&check).map_err(|error| error.to_string()),
-            )
+        let event_version = check.latest_version.clone();
+        self.spawn_event(ctx, move || AppEvent::CliUpdateStaged {
+            version: event_version,
+            result: update::stage_cli_update(&check).map_err(|error| error.to_string()),
         });
     }
 

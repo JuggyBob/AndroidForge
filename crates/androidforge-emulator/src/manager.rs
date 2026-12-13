@@ -421,6 +421,16 @@ impl EmulatorManager {
             tokio::time::sleep(Duration::from_millis(400)).await;
             process_exited = !process_exists(pid);
         }
+        if pid.is_none() {
+            // Without a pid, process exit cannot be positively verified;
+            // report adb disconnect as the (only) evidence, not a verified exit.
+            process_exited = adb_disconnected;
+            if adb_disconnected {
+                notes.push(
+                    "emulator pid was unknown; stop is verified by adb disconnect only".to_string(),
+                );
+            }
+        }
         if !process_exited || !adb_disconnected {
             notes.push(
                 "emulator did not disappear from both the process table and adb before the stop timeout"

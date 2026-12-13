@@ -215,6 +215,42 @@ impl App {
                     }
                 }
             }
+            AppEvent::TimelineBundle { key, result } => {
+                if self.timeline.loading_for.as_deref() == Some(key.as_str()) {
+                    self.timeline.loading_for = None;
+                }
+                let current_key = self.run_detail.as_ref().map(|detail| {
+                    format!(
+                        "{}|{}",
+                        detail.detail.report.run_id, detail.detail.path.path
+                    )
+                });
+                if current_key.as_deref() != Some(key.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(bundle) => {
+                        let has_step = bundle
+                            .events
+                            .iter()
+                            .enumerate()
+                            .find(|(_, event)| event.kind == crate::models::TimelineEventKind::Step)
+                            .map(|(index, _)| index);
+                        self.timeline.selected_event = if bundle.events.is_empty() {
+                            None
+                        } else {
+                            has_step.or(Some(0))
+                        };
+                        self.timeline.bundle = Some(bundle);
+                        self.timeline.loaded_for = Some(key);
+                    }
+                    Err(error) => {
+                        self.timeline.load_error = Some(error.clone());
+                        self.timeline.loaded_for = Some(key);
+                        self.toast(format!("Timeline load failed: {error}"), ToastLevel::Error);
+                    }
+                }
+            }
             AppEvent::JobPanicked => {
                 self.refresh.in_flight.clear();
                 self.compare.loading = false;
@@ -283,7 +319,10 @@ impl App {
                     }
                 }
             }
-            AppEvent::Logcat(result) => {
+            AppEvent::Logcat { session, result } => {
+                if self.logcat.session_id.as_deref() != Some(session.as_str()) {
+                    return;
+                }
                 self.logcat.loading = false;
                 self.logcat.last_capture = Some(Instant::now());
                 match result {
@@ -297,7 +336,10 @@ impl App {
                     }
                 }
             }
-            AppEvent::Frame(result) => {
+            AppEvent::Frame { session, result } => {
+                if self.inspector.session_id.as_deref() != Some(session.as_str()) {
+                    return;
+                }
                 self.inspector.frame_loading = false;
                 self.inspector.last_frame = Some(Instant::now());
                 match result {
@@ -339,7 +381,10 @@ impl App {
                     Err(error) => self.inspector.frame_error = Some(error),
                 }
             }
-            AppEvent::Hierarchy(result) => {
+            AppEvent::Hierarchy { session, result } => {
+                if self.inspector.session_id.as_deref() != Some(session.as_str()) {
+                    return;
+                }
                 self.inspector.hierarchy_loading = false;
                 self.inspector.last_hierarchy = Some(Instant::now());
                 match result {
@@ -367,7 +412,10 @@ impl App {
                     Err(error) => self.inspector.hierarchy_error = Some(error),
                 }
             }
-            AppEvent::Performance(result) => {
+            AppEvent::Performance { session, result } => {
+                if self.inspector.session_id.as_deref() != Some(session.as_str()) {
+                    return;
+                }
                 self.inspector.performance_loading = false;
                 match result {
                     Ok(report) => {
@@ -377,7 +425,7 @@ impl App {
                     Err(error) => self.inspector.performance_error = Some(error),
                 }
             }
-            AppEvent::CliUpdateStaged(result) => {
+            AppEvent::CliUpdateStaged { version, result } => {
                 self.update.repair_busy = false;
                 match result {
                     Ok(staged) => {
@@ -385,17 +433,16 @@ impl App {
                         self.update.repair_message = Some(
                             "Update downloaded and verified. Confirm replacement.".to_string(),
                         );
-                        if let (Some(target), Some(check)) = (
-                            self.cli
-                                .resolution
-                                .as_ref()
-                                .map(|resolution| resolution.path.clone()),
-                            self.update.value.as_ref(),
-                        ) {
+                        if let Some(target) = self
+                            .cli
+                            .resolution
+                            .as_ref()
+                            .map(|resolution| resolution.path.clone())
+                        {
                             self.confirm(ConfirmAction::InstallCli {
                                 staged,
                                 target,
-                                version: check.latest_version.clone(),
+                                version,
                             });
                         }
                     }
@@ -464,7 +511,10 @@ impl App {
                     }
                 }
             }
-            AppEvent::Explanation(result) => {
+            AppEvent::Explanation { run_id, result } => {
+                if self.triage.run_id.as_deref() != Some(run_id.as_str()) {
+                    return;
+                }
                 self.triage.explanation_loading = false;
                 match result {
                     Ok(explanation) => {
@@ -490,7 +540,10 @@ impl App {
                     }
                 }
             }
-            AppEvent::Health(result) => {
+            AppEvent::Health { serial, result } => {
+                if self.health_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
                 self.health_loading = false;
                 match result {
                     Ok(health) => {

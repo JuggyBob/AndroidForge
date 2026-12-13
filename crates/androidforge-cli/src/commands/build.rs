@@ -640,6 +640,7 @@ async fn run_spec_to_files(spec: &CommandSpec) -> std::io::Result<CommandOutput>
             command.creation_flags(CREATE_NO_WINDOW);
         }
     }
+    androidforge_process::record_spawned_command(&spec.program, &spec.args);
     let started = Instant::now();
     let mut child = command.spawn()?;
     let pid = child.id();

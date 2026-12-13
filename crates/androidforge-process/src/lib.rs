@@ -20,7 +20,7 @@ pub use encoding::{decode_lossless, decode_text, looks_like_text};
 pub use process_util::{kill_tree, kill_tree_verified, process_exists, process_image_name};
 pub use runner::{
     CommandOutput, CommandSpec, ProcessError, ProcessResult, Runner, drain_recorded_commands,
-    set_record_commands,
+    record_spawned_command, set_record_commands,
 };
 pub use shell::{escape_input_text, shell_quote, shell_quote_join};
 

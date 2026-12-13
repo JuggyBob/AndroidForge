@@ -104,7 +104,9 @@ pub async fn execute(cli: &Cli) -> Result<CommandSuccess> {
         }
         Command::Emulator { command } => {
             let ctx = CliContext::new(cli)?;
-            session::emulator(&ctx, command).await
+            let mut result = session::emulator(&ctx, command).await?;
+            result.command = format!("emulator.{}", emulator_name(command));
+            Ok(result)
         }
         Command::Snapshot { command } => {
             let ctx = CliContext::new(cli)?;
@@ -617,7 +619,7 @@ fn report_name(command: &ReportCommand) -> &'static str {
         ReportCommand::Bundle(_) => "bundle",
         ReportCommand::Export(_) => "export",
         ReportCommand::Repro(_) => "repro",
-        ReportCommand::Import { .. } => "import",
+        ReportCommand::Import { .. } => "import.junit",
     }
 }
 

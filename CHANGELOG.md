@@ -4,6 +4,16 @@ All notable changes to AndroidForge are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning;
 the 1.0 line is the supported stable contract. Historical pre-1.0 entries are preserved unchanged.
 
+## [1.3.0] - 2026-12-13
+
+### Added
+
+Performance pass (Win32 process-image queries instead of per-call `tasklist` spawns; parallel doctor probes: `session list` from ~1.8s to ~0.12s, `doctor` from ~1.7s to ~0.4s), atomic `ui flow`, `--echo-commands` (including on error envelopes and detached spawns), IME keyevent-cadence text entry, inline MCP screenshots and element screenshots, structured framestats fields, logcat delta poll with content anchor, crash watch, `app state-dump` including DataStore protobuf parsing, `app open-uri` landing detection, `devices sensors/clock/network/clipboard`, `capture record extract-frames`, opt-in persistent adb shell, `ui pinch` via kernel input events, logcat capture byte-offset delta polling, tap paint-latency measurement, physical `cmd sensorservice` fallback, and complete MCP parameter descriptions. Measured surface: 248 catalog commands, 249 MCP tools, 41/41 schemas. See the [v1.3.0 release notes](docs/release-notes/v1.3.0.md).
+
+### Fixed
+
+Forty-agent full-codebase bug sweep (hundreds of findings): session/emulator PID persistence and locked-writer resurrection, validated remote-ADB endpoint deserialization, job gate bound to the executed argv with authenticated workers and no terminal-job re-execution, OEM install-confirmation watcher gating (no taps before dry-run/risk checks or on non-installer surfaces), `devices` dry-run and read-back verification, agent/context single-target resolution and terminal-session handling, logcat capture stop safety, sidecar redaction binding and delta polling, password masking across hierarchy/a11y/text-result surfaces, header-based framestats and paint-latency parsing, tap vs long-press gesture-kind resolution, conformance/scenario/hook false-pass fixes, doctor probe false-ok fixes, catalog `doctor` leaf, export/prune hardening, desktop safe-join/cache/comparison safety, and release checksum gates that now recompute and compare every published asset digest.
+
 ## [1.2.1] - 2026-12-12
 
 ### Fixed
@@ -1470,6 +1480,7 @@ First public alpha of the local-first AndroidForge CLI.
 - No GUI, daemon, cloud, telemetry, HTML reports, visual diff, release publishing or signing automation.
 
 [Unreleased]: https://github.com/JuggyBob/AndroidForge/compare/v1.1.1...HEAD
+[1.3.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.3.0
 [1.2.1]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.2.1
 [1.2.0]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.2.0
 [1.1.1]: https://github.com/JuggyBob/AndroidForge/releases/tag/v1.1.1

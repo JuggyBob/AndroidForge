@@ -2271,11 +2271,7 @@ pub(crate) async fn launch_request(
     ctx.ensure_risk_allowed(&device, Risk::AppControl, "launching an app or intent")?;
     execute_in_run!(
         ctx,
-        if uses_intent {
-            "app.intent"
-        } else {
-            "app.launch"
-        },
+        "app.launch",
         Some(if uses_intent {
             "app intent start"
         } else {
@@ -2318,11 +2314,7 @@ pub(crate) async fn launch_request(
                     .unwrap_or_default()
             );
             Ok(success(
-                if uses_intent {
-                    "app.intent"
-                } else {
-                    "app.launch"
-                },
+                "app.launch",
                 serde_json::to_value(&result)?,
                 human,
             )

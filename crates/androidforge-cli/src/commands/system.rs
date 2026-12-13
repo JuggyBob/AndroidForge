@@ -172,7 +172,7 @@ async fn wait_notifications(
     notifications: &Notifications,
     device: &androidforge_core::model::Device,
     args: &NotificationWaitArgs,
-    _assertion: bool,
+    assertion: bool,
 ) -> Result<CommandSuccess> {
     let selector: NotificationSelector = args.selector.clone().into_selector();
     let timeout = ctx.parse_timeout(
@@ -200,7 +200,16 @@ async fn wait_notifications(
     };
     let mut value = serde_json::to_value(&result)?;
     crate::commands::diagnostics::redact_json_strings(&mut value, &redactor);
-    Ok(success("notifications.wait", value, human).with_device(device.serial.clone()))
+    Ok(success(
+        if assertion {
+            "notifications.assert"
+        } else {
+            "notifications.wait"
+        },
+        value,
+        human,
+    )
+    .with_device(device.serial.clone()))
 }
 
 pub async fn jobs(ctx: &CliContext, command: &JobsCommand) -> Result<CommandSuccess> {
@@ -282,9 +291,8 @@ pub async fn jobs(ctx: &CliContext, command: &JobsCommand) -> Result<CommandSucc
             .with_optional_session(session.map(|session| session.id.clone()))
             .with_device(device.serial.clone()))
         }
-        JobsCommand::Wait(args) | JobsCommand::Assert(args) => {
-            wait_jobs(ctx, &jobs, &device, args).await
-        }
+        JobsCommand::Wait(args) => wait_jobs(ctx, &jobs, &device, args, false).await,
+        JobsCommand::Assert(args) => wait_jobs(ctx, &jobs, &device, args, true).await,
     }
 }
 
@@ -293,6 +301,7 @@ async fn wait_jobs(
     jobs: &Jobs,
     device: &androidforge_core::model::Device,
     args: &DeviceJobWaitArgs,
+    assertion: bool,
 ) -> Result<CommandSuccess> {
     let selector = androidforge_diagnostics::JobSelector {
         package: args.package.clone(),
@@ -305,7 +314,11 @@ async fn wait_jobs(
     )?;
     let result = jobs.wait(&device.serial, &selector, timeout).await?;
     Ok(success(
-        "jobs.wait",
+        if assertion {
+            "jobs.assert"
+        } else {
+            "jobs.wait"
+        },
         serde_json::to_value(&result)?,
         format!(
             "Observed JobScheduler job after {} attempt(s): {:?}\n",
@@ -340,11 +353,14 @@ pub async fn alarms(ctx: &CliContext, command: &AlarmsCommand) -> Result<Command
                     .collect::<Vec<_>>()
                     .join("")
             };
-            Ok(
-                success("alarms.list", serde_json::to_value(&result)?, human)
-                    .with_optional_session(session.map(|session| session.id.clone()))
-                    .with_device(device.serial.clone()),
-            )
+            let command_name = if matches!(command, AlarmsCommand::Next { .. }) {
+                "alarms.next"
+            } else {
+                "alarms.list"
+            };
+            Ok(success(command_name, serde_json::to_value(&result)?, human)
+                .with_optional_session(session.map(|session| session.id.clone()))
+                .with_device(device.serial.clone()))
         }
         AlarmsCommand::Wait { package, timeout } => {
             let timeout =
@@ -429,8 +445,13 @@ pub async fn permissions(ctx: &CliContext, command: &PermissionsCommand) -> Resu
                 .await?
         }
     };
+    let command_name = match action {
+        "check" => "permissions.check",
+        "grant" => "permissions.grant",
+        _ => "permissions.revoke",
+    };
     Ok(success(
-        "permissions",
+        command_name,
         serde_json::json!({"action": action, "state": state}),
         format!(
             "{} {}: granted={:?} source={}\n",
@@ -540,8 +561,13 @@ pub async fn doze(ctx: &CliContext, command: &DozeCommand) -> Result<CommandSucc
             manager.unforce_doze(&device.serial).await?
         }
     };
+    let command_name = match command {
+        DozeCommand::Status => "doze.status",
+        DozeCommand::Force => "doze.force",
+        DozeCommand::Unforce => "doze.unforce",
+    };
     Ok(success(
-        "doze",
+        command_name,
         serde_json::to_value(&state)?,
         format!(
             "Doze state={:?} light={:?} charging={:?}\n",
@@ -625,8 +651,13 @@ pub async fn battery(ctx: &CliContext, command: &BatteryCommand) -> Result<Comma
             manager.battery_reset(&device.serial).await?
         }
     };
+    let command_name = match command {
+        BatteryCommand::Status => "battery.status",
+        BatteryCommand::Unplug => "battery.unplug",
+        BatteryCommand::Reset => "battery.reset",
+    };
     Ok(success(
-        "battery",
+        command_name,
         serde_json::to_value(&state)?,
         format!(
             "level={:?} status={:?} ac={:?} usb={:?}\n",
@@ -741,8 +772,15 @@ pub async fn network(ctx: &CliContext, command: &NetworkCommand) -> Result<Comma
         }
         _ => unreachable!("new network commands return early"),
     };
+    let command_name = match command {
+        NetworkCommand::Status => "network.status",
+        NetworkCommand::Airplane { .. } => "network.airplane",
+        NetworkCommand::Wifi { .. } => "network.wifi",
+        NetworkCommand::Data { .. } => "network.data",
+        _ => "network",
+    };
     Ok(success(
-        "network",
+        command_name,
         serde_json::to_value(&state)?,
         format!(
             "airplane={:?} wifi={:?} mobile_data={:?} active={:?}\n",
@@ -936,13 +974,17 @@ async fn network_proxy(
             .with_device(device.serial.clone()))
         }
         NetworkProxyCommand::Set { .. } | NetworkProxyCommand::Clear => {
+            let command_name = match command {
+                NetworkProxyCommand::Clear => "network.proxy.clear",
+                _ => "network.proxy.set",
+            };
             let proxy = match command {
                 NetworkProxyCommand::Set { proxy } => Some(proxy.as_str()),
                 _ => None,
             };
             if ctx.dry_run {
                 return Ok(success(
-                    "network.proxy.set",
+                    command_name,
                     serde_json::json!({"dry_run": true, "proxy": proxy, "requires_physical_mutation": device.kind == androidforge_core::model::DeviceKind::Physical}),
                     format!("Would set device proxy to {:?}.\n", proxy),
                 )
@@ -956,7 +998,7 @@ async fn network_proxy(
             }
             let state = manager.set_proxy(&device.serial, proxy).await?;
             Ok(success(
-                "network.proxy.set",
+                command_name,
                 serde_json::to_value(&state)?,
                 format!("proxy={:?}\n", state.proxy),
             )

@@ -574,7 +574,9 @@ fn device(app: &mut App, ui: &mut egui::Ui) {
                     ui.selectable_value(&mut app.setup.create_avd, avd.clone(), avd);
                 }
             });
-        if primary_button(ui, "Test device").clicked() {
+        let test_response = primary_button(ui, "Test device");
+        let test_disabled = app.setup.test_running || app.active_operation();
+        if !test_disabled && test_response.clicked() {
             app.setup_test_device(ui.ctx());
         }
         if app.setup.test_running {

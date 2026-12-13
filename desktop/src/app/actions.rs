@@ -675,8 +675,10 @@ impl App {
         let invocation = self
             .project_invocation(["report", "explain", run_id])
             .timeout(Duration::from_secs(30));
-        self.spawn_event(ctx, move || {
-            AppEvent::Explanation(run_result::<DiagnosisExplanation>(&runner, invocation))
+        let event_run_id = run_id.to_string();
+        self.spawn_event(ctx, move || AppEvent::Explanation {
+            run_id: event_run_id,
+            result: run_result::<DiagnosisExplanation>(&runner, invocation),
         });
     }
 
@@ -691,8 +693,10 @@ impl App {
         let invocation = self
             .invocation(["devices", "health", "--serial", serial])
             .timeout(Duration::from_secs(90));
-        self.spawn_event(ctx, move || {
-            AppEvent::Health(run_result::<serde_json::Value>(&runner, invocation))
+        let event_serial = serial.to_string();
+        self.spawn_event(ctx, move || AppEvent::Health {
+            serial: event_serial,
+            result: run_result::<serde_json::Value>(&runner, invocation),
         });
     }
 

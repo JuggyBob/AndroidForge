@@ -61,8 +61,25 @@ pub async fn ui(ctx: &CliContext, command: &UiCommand) -> Result<CommandSuccess>
     let serial = device.serial.clone();
     if let Some(operation) = ui_input_operation(command) {
         if ctx.dry_run {
+            let dry_run_name = match command {
+                UiCommand::Tap(_) => "ui.tap",
+                UiCommand::LongPress(_) => "ui.long-press",
+                UiCommand::Drag(_) => "ui.drag",
+                UiCommand::Flow(_) => "ui.flow",
+                UiCommand::Pinch(_) => "ui.pinch",
+                UiCommand::Text(_) => "ui.text",
+                UiCommand::Clear(_) => "ui.clear",
+                UiCommand::Scroll(_) => "ui.scroll",
+                UiCommand::ScrollTo(_) => "ui.scroll-to",
+                UiCommand::Swipe(_) => "ui.swipe",
+                UiCommand::Back(_) => "ui.back",
+                UiCommand::Home => "ui.home",
+                UiCommand::Keyevent(_) => "ui.keyevent",
+                UiCommand::HideKeyboard => "ui.hide-keyboard",
+                _ => "ui.input",
+            };
             return Ok(success(
-                "ui.input",
+                dry_run_name,
                 serde_json::json!({
                     "dry_run": true,
                     "operation": operation,

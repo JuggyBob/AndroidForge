@@ -95,6 +95,7 @@ impl App {
             self.logcat.error = Some("Select a session before streaming logcat.".to_string());
             return;
         };
+        let event_session = session.clone();
         let mut args = vec![
             "diagnostics".to_string(),
             "logcat".to_string(),
@@ -121,13 +122,17 @@ impl App {
             .timeout(Duration::from_secs(20));
         self.logcat.loading = true;
         self.logcat.last_capture = Some(Instant::now());
-        self.spawn_event(ctx, move || {
-            AppEvent::Logcat(run_result::<LogcatPeek>(&runner, invocation))
+        self.spawn_event(ctx, move || AppEvent::Logcat {
+            session: event_session,
+            result: run_result::<LogcatPeek>(&runner, invocation),
         });
     }
 
     pub fn inspector_select_session(&mut self, session: Option<String>) {
         self.inspector.session_id = session;
+        self.inspector.frame_loading = false;
+        self.inspector.hierarchy_loading = false;
+        self.inspector.performance_loading = false;
         self.inspector.hierarchy = None;
         self.inspector.selected_node = None;
         self.inspector.collapsed.clear();
@@ -175,6 +180,7 @@ impl App {
             self.inspector.performance_error = Some("Select a session first".to_string());
             return;
         };
+        let event_session = session.clone();
         let cold = self.inspector.performance_cold;
         let mut args = vec![
             "diagnostics".to_string(),
@@ -190,10 +196,9 @@ impl App {
             .timeout(Duration::from_secs(180));
         self.inspector.performance_loading = true;
         self.inspector.performance_error = None;
-        self.spawn_event(ctx, move || {
-            AppEvent::Performance(run_result::<crate::models::PerformanceReport>(
-                &runner, invocation,
-            ))
+        self.spawn_event(ctx, move || AppEvent::Performance {
+            session: event_session,
+            result: run_result::<crate::models::PerformanceReport>(&runner, invocation),
         });
     }
     pub(super) fn poll_inspector(&mut self, ctx: &egui::Context) {
@@ -235,6 +240,7 @@ impl App {
             self.inspector.frame_error = Some("Select a session to preview a device.".to_string());
             return;
         };
+        let event_session = session.clone();
         let safe_session = session
             .chars()
             .map(|character| {
@@ -261,8 +267,9 @@ impl App {
             ])
             .timeout(Duration::from_secs(30));
         self.inspector.frame_loading = true;
-        self.spawn_event(ctx, move || {
-            AppEvent::Frame(run_result::<FrameResult>(&runner, invocation))
+        self.spawn_event(ctx, move || AppEvent::Frame {
+            session: event_session,
+            result: run_result::<FrameResult>(&runner, invocation),
         });
     }
 
@@ -275,6 +282,7 @@ impl App {
                 Some("Select a session to inspect UI hierarchy.".to_string());
             return;
         };
+        let event_session = session.clone();
         let invocation = self
             .project_invocation([
                 "ui".to_string(),
@@ -284,8 +292,9 @@ impl App {
             ])
             .timeout(Duration::from_secs(30));
         self.inspector.hierarchy_loading = true;
-        self.spawn_event(ctx, move || {
-            AppEvent::Hierarchy(run_result::<UiInspectResult>(&runner, invocation))
+        self.spawn_event(ctx, move || AppEvent::Hierarchy {
+            session: event_session,
+            result: run_result::<UiInspectResult>(&runner, invocation),
         });
     }
 

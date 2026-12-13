@@ -108,7 +108,9 @@ pub fn apply_error(error: &mut ForgeError, plan: OutputPlan) {
     let brief = plan.brief();
     let max_text = plan.limits.max_text_chars;
     let body = error.body_mut();
+    let suggestions_total = body.suggestions.len();
     body.suggestions.truncate(if brief { 2 } else { 3 });
+    let artifacts_total = body.artifacts.len();
     for suggestion in &mut body.suggestions {
         *suggestion = truncate(suggestion, max_text.max(80));
     }
@@ -132,6 +134,18 @@ pub fn apply_error(error: &mut ForgeError, plan: OutputPlan) {
             .take(8)
             .collect::<std::collections::BTreeSet<_>>();
         body.context.retain(|key, _| keep.contains(key));
+    }
+    if suggestions_total > body.suggestions.len() {
+        body.context
+            .insert("suggestions_total".to_string(), json!(suggestions_total));
+        body.context
+            .insert("suggestions_truncated".to_string(), json!(true));
+    }
+    if artifacts_total > body.artifacts.len() {
+        body.context
+            .insert("artifacts_total".to_string(), json!(artifacts_total));
+        body.context
+            .insert("artifacts_truncated".to_string(), json!(true));
     }
     for (key, value) in &mut body.context {
         shrink_context_value(key, value, plan);
@@ -747,8 +761,14 @@ fn compact_diff(value: &mut Value, plan: OutputPlan) {
             for item in items.iter_mut() {
                 if let Some(object) = item.as_object_mut() {
                     truncate_field(object, "path", max_text);
+                    let mut changes_dropped = false;
                     if let Some(changes) = object.get_mut("changes").and_then(Value::as_array_mut) {
+                        let total = changes.len();
                         changes.truncate(4);
+                        changes_dropped = total > changes.len();
+                    }
+                    if changes_dropped {
+                        object.insert("changes_truncated".to_string(), json!(true));
                     }
                 }
             }
@@ -805,45 +825,82 @@ fn compact_receipt(receipt: &mut Map<String, Value>, plan: OutputPlan) {
         } else {
             plan.limits.max_items.min(5)
         };
+        let mut any_dropped = false;
         for key in ["added", "removed"] {
             if let Some(items) = changes.get_mut(key).and_then(Value::as_array_mut) {
+                let total = items.len();
                 items.truncate(limit);
+                any_dropped = any_dropped || total > items.len();
                 for item in items {
                     compact_node(item, brief, max_text);
                 }
             }
         }
         if let Some(items) = changes.get_mut("modified").and_then(Value::as_array_mut) {
+            let total = items.len();
             items.truncate(limit);
+            any_dropped = any_dropped || total > items.len();
+        }
+        if any_dropped {
+            changes.insert("truncated".to_string(), json!(true));
         }
     }
+    let mut evidence_marker: Option<(usize, usize)> = None;
     if let Some(evidence) = receipt
         .get_mut("effect_evidence")
         .and_then(Value::as_array_mut)
     {
+        let total = evidence.len();
         evidence.truncate(if brief { 1 } else { 3 });
+        evidence_marker = Some((total, evidence.len()));
         for item in evidence {
             if let Some(text) = item.as_str() {
                 *item = Value::String(truncate(text, max_text));
             }
         }
     }
+    if let Some((total, kept)) = evidence_marker
+        && total > kept
+    {
+        receipt.insert("effect_evidence_total".to_string(), json!(total));
+        receipt.insert("effect_evidence_truncated".to_string(), json!(true));
+    }
+    let mut warnings_marker: Option<(usize, usize)> = None;
     if let Some(warnings) = receipt.get_mut("warnings").and_then(Value::as_array_mut) {
+        let total = warnings.len();
         warnings.truncate(plan.limits.max_items.min(3));
+        warnings_marker = Some((total, warnings.len()));
         for warning in warnings {
             if let Some(text) = warning.as_str() {
                 *warning = Value::String(truncate(text, max_text));
             }
         }
     }
+    if let Some((total, kept)) = warnings_marker
+        && total > kept
+    {
+        receipt.insert("warnings_total".to_string(), json!(total));
+        receipt.insert("warnings_truncated".to_string(), json!(true));
+    }
+    let mut conditions_marker: Option<(usize, usize)> = None;
     if let Some(postcondition) = receipt
         .get_mut("postcondition")
         .and_then(Value::as_object_mut)
-        && let Some(conditions) = postcondition
+    {
+        if let Some(conditions) = postcondition
             .get_mut("conditions")
             .and_then(Value::as_array_mut)
-    {
-        conditions.truncate(4);
+        {
+            let total = conditions.len();
+            conditions.truncate(4);
+            conditions_marker = Some((total, conditions.len()));
+        }
+        if let Some((total, kept)) = conditions_marker
+            && total > kept
+        {
+            postcondition.insert("conditions_total".to_string(), json!(total));
+            postcondition.insert("conditions_truncated".to_string(), json!(true));
+        }
     }
 }
 
@@ -896,16 +953,34 @@ fn compact_context(value: &mut Value, plan: OutputPlan) {
             retain_available_map(screen, &["available", "reason", "code"], true);
         }
     }
+    let mut actions_marker: Option<(usize, usize)> = None;
     if let Some(actions) = object.get_mut("next_actions").and_then(Value::as_array_mut) {
+        let total = actions.len();
         actions.truncate(3);
+        actions_marker = Some((total, actions.len()));
     }
+    if let Some((total, kept)) = actions_marker
+        && total > kept
+    {
+        object.insert("next_actions_total".to_string(), json!(total));
+        object.insert("next_actions_truncated".to_string(), json!(true));
+    }
+    let mut warnings_marker: Option<(usize, usize)> = None;
     if let Some(warnings) = object.get_mut("warnings").and_then(Value::as_array_mut) {
+        let total = warnings.len();
         warnings.truncate(3);
+        warnings_marker = Some((total, warnings.len()));
         for warning in warnings {
             if let Some(text) = warning.as_str() {
                 *warning = Value::String(truncate(text, max_text));
             }
         }
+    }
+    if let Some((total, kept)) = warnings_marker
+        && total > kept
+    {
+        object.insert("warnings_total".to_string(), json!(total));
+        object.insert("warnings_truncated".to_string(), json!(true));
     }
 }
 
@@ -955,16 +1030,34 @@ fn compact_agent_test(value: &mut Value, plan: OutputPlan) {
         }
     }
     object.remove("artifacts");
+    let mut actions_marker: Option<(usize, usize)> = None;
     if let Some(actions) = object.get_mut("next_actions").and_then(Value::as_array_mut) {
+        let total = actions.len();
         actions.truncate(if brief { 2 } else { 3 });
+        actions_marker = Some((total, actions.len()));
     }
+    if let Some((total, kept)) = actions_marker
+        && total > kept
+    {
+        object.insert("next_actions_total".to_string(), json!(total));
+        object.insert("next_actions_truncated".to_string(), json!(true));
+    }
+    let mut warnings_marker: Option<(usize, usize)> = None;
     if let Some(warnings) = object.get_mut("warnings").and_then(Value::as_array_mut) {
+        let total = warnings.len();
         warnings.truncate(3);
+        warnings_marker = Some((total, warnings.len()));
         for warning in warnings {
             if let Some(text) = warning.as_str() {
                 *warning = Value::String(truncate(text, max_text));
             }
         }
+    }
+    if let Some((total, kept)) = warnings_marker
+        && total > kept
+    {
+        object.insert("warnings_total".to_string(), json!(total));
+        object.insert("warnings_truncated".to_string(), json!(true));
     }
 }
 
@@ -993,14 +1086,22 @@ fn compact_stage(stage: &mut Value, max_text: usize) {
                         | "flow"
                 )
         });
-        for (key, value) in details {
+        let mut dropped_keys: Vec<String> = Vec::new();
+        for (key, value) in details.iter_mut() {
             if matches!(key.as_str(), "reason" | "proof" | "package")
                 && let Some(text) = value.as_str()
             {
                 *value = Value::String(truncate(text, max_text));
             } else if let Some(items) = value.as_array_mut() {
+                let total = items.len();
                 items.truncate(5);
+                if total > items.len() {
+                    dropped_keys.push(format!("{key}_truncated"));
+                }
             }
+        }
+        for key in dropped_keys {
+            details.insert(key, json!(true));
         }
     }
 }
@@ -1041,8 +1142,17 @@ fn compact_explain(value: &mut Value, plan: OutputPlan) {
             ],
         );
     }
+    let mut actions_marker: Option<(usize, usize)> = None;
     if let Some(actions) = object.get_mut("next_actions").and_then(Value::as_array_mut) {
+        let total = actions.len();
         actions.truncate(3);
+        actions_marker = Some((total, actions.len()));
+    }
+    if let Some((total, kept)) = actions_marker
+        && total > kept
+    {
+        object.insert("next_actions_total".to_string(), json!(total));
+        object.insert("next_actions_truncated".to_string(), json!(true));
     }
 }
 
@@ -1051,6 +1161,12 @@ fn compact_performance(value: &mut Value, plan: OutputPlan) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
+    if let Some(commands) = object.get("commands").and_then(Value::as_array)
+        && !commands.is_empty()
+    {
+        let total = commands.len();
+        object.insert("commands_total".to_string(), json!(total));
+    }
     object.insert("commands".to_string(), json!([]));
     if brief {
         object.remove("foreground");
@@ -1108,8 +1224,17 @@ fn compact_performance(value: &mut Value, plan: OutputPlan) {
             cpu.remove(key);
         }
     }
+    let mut warnings_marker: Option<(usize, usize)> = None;
     if let Some(warnings) = object.get_mut("warnings").and_then(Value::as_array_mut) {
+        let total = warnings.len();
         warnings.truncate(3);
+        warnings_marker = Some((total, warnings.len()));
+    }
+    if let Some((total, kept)) = warnings_marker
+        && total > kept
+    {
+        object.insert("warnings_total".to_string(), json!(total));
+        object.insert("warnings_truncated".to_string(), json!(true));
     }
 }
 
@@ -1149,8 +1274,17 @@ fn compact_install(value: &mut Value, plan: OutputPlan) {
                 build.remove(key);
             }
         }
+        let mut notes_marker: Option<(usize, usize)> = None;
         if let Some(notes) = build.get_mut("notes").and_then(Value::as_array_mut) {
+            let total = notes.len();
             notes.truncate(3);
+            notes_marker = Some((total, notes.len()));
+        }
+        if let Some((total, kept)) = notes_marker
+            && total > kept
+        {
+            build.insert("notes_total".to_string(), json!(total));
+            build.insert("notes_truncated".to_string(), json!(true));
         }
     }
     if let Some(installed) = object.get_mut("installed").and_then(Value::as_object_mut) {
@@ -1159,8 +1293,10 @@ fn compact_install(value: &mut Value, plan: OutputPlan) {
             &["package", "version_name", "version_code", "debuggable"],
         );
     }
+    let mut splits_total: Option<usize> = None;
     if let Some(splits) = object.get_mut("splits").and_then(Value::as_array_mut) {
         if brief {
+            splits_total = Some(splits.len());
             splits.clear();
         } else {
             for split in splits {
@@ -1170,6 +1306,12 @@ fn compact_install(value: &mut Value, plan: OutputPlan) {
                 );
             }
         }
+    }
+    if let Some(total) = splits_total
+        && total > 0
+    {
+        object.insert("splits_total".to_string(), json!(total));
+        object.insert("splits_truncated".to_string(), json!(true));
     }
     if let Some(diff) = object.get_mut("diff").and_then(Value::as_object_mut) {
         compact_diff_object(diff, plan);
@@ -1182,11 +1324,20 @@ fn compact_install(value: &mut Value, plan: OutputPlan) {
             object.remove("signature_diagnosis");
         } else {
             diagnosis.remove("notes");
+            let mut suggestions_marker: Option<(usize, usize)> = None;
             if let Some(suggestions) = diagnosis
                 .get_mut("suggestions")
                 .and_then(Value::as_array_mut)
             {
+                let total = suggestions.len();
                 suggestions.truncate(2);
+                suggestions_marker = Some((total, suggestions.len()));
+            }
+            if let Some((total, kept)) = suggestions_marker
+                && total > kept
+            {
+                diagnosis.insert("suggestions_total".to_string(), json!(total));
+                diagnosis.insert("suggestions_truncated".to_string(), json!(true));
             }
             truncate_field(diagnosis, "message", max_text);
             truncate_field(diagnosis, "install_output", max_text);
@@ -1211,8 +1362,11 @@ fn compact_diff_object(diff: &mut Map<String, Value>, plan: OutputPlan) {
 
 fn compact_diff_fields(diff: &mut Map<String, Value>, plan: OutputPlan) {
     let brief = plan.brief();
+    let mut fields_marker: Option<(usize, usize)> = None;
     if let Some(fields) = diff.get_mut("fields").and_then(Value::as_array_mut) {
+        let total = fields.len();
         fields.truncate(if brief { 6 } else { 20 });
+        fields_marker = Some((total, fields.len()));
         for field in fields {
             let Some(object) = field.as_object_mut() else {
                 continue;
@@ -1225,8 +1379,23 @@ fn compact_diff_fields(diff: &mut Map<String, Value>, plan: OutputPlan) {
             }
         }
     }
+    if let Some((total, kept)) = fields_marker
+        && total > kept
+    {
+        diff.insert("fields_total".to_string(), json!(total));
+        diff.insert("fields_truncated".to_string(), json!(true));
+    }
+    let mut warnings_marker: Option<(usize, usize)> = None;
     if let Some(warnings) = diff.get_mut("warnings").and_then(Value::as_array_mut) {
+        let total = warnings.len();
         warnings.truncate(3);
+        warnings_marker = Some((total, warnings.len()));
+    }
+    if let Some((total, kept)) = warnings_marker
+        && total > kept
+    {
+        diff.insert("warnings_total".to_string(), json!(total));
+        diff.insert("warnings_truncated".to_string(), json!(true));
     }
 }
 
@@ -1318,13 +1487,22 @@ fn compact_apk(value: &mut Value, plan: OutputPlan) {
                 );
             }
         }
+        let mut warnings_marker: Option<(usize, usize)> = None;
         if let Some(warnings) = artifact.get_mut("warnings").and_then(Value::as_array_mut) {
+            let total = warnings.len();
             warnings.truncate(3);
+            warnings_marker = Some((total, warnings.len()));
             for warning in warnings {
                 if let Some(text) = warning.as_str() {
                     *warning = Value::String(truncate(text, max_text));
                 }
             }
+        }
+        if let Some((total, kept)) = warnings_marker
+            && total > kept
+        {
+            artifact.insert("warnings_total".to_string(), json!(total));
+            artifact.insert("warnings_truncated".to_string(), json!(true));
         }
     }
 }
@@ -1338,13 +1516,33 @@ fn compact_apk_resolve(value: &mut Value, plan: OutputPlan) {
     if brief {
         object.remove("patterns");
         object.remove("considered");
+        let rejected_total = object
+            .get("rejected")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
         object.remove("rejected");
-    } else if let Some(rejected) = object.get_mut("rejected").and_then(Value::as_array_mut) {
-        rejected.truncate(5);
-        for item in rejected {
-            if let Some(item) = item.as_object_mut() {
-                truncate_field(item, "reason", max_text);
+        if rejected_total > 0 {
+            object.insert("rejected_total".to_string(), json!(rejected_total));
+            object.insert("rejected_truncated".to_string(), json!(true));
+        }
+    } else {
+        let mut rejected_marker: Option<(usize, usize)> = None;
+        if let Some(rejected) = object.get_mut("rejected").and_then(Value::as_array_mut) {
+            let total = rejected.len();
+            rejected.truncate(5);
+            rejected_marker = Some((total, rejected.len()));
+            for item in rejected {
+                if let Some(item) = item.as_object_mut() {
+                    truncate_field(item, "reason", max_text);
+                }
             }
+        }
+        if let Some((total, kept)) = rejected_marker
+            && total > kept
+        {
+            object.insert("rejected_total".to_string(), json!(total));
+            object.insert("rejected_truncated".to_string(), json!(true));
         }
     }
     if let Some(selected) = object.get_mut("selected").and_then(Value::as_object_mut) {

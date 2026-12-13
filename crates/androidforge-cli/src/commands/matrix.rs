@@ -320,6 +320,7 @@ pub async fn matrix(cli: &Cli, args: &AgentMatrixArgs) -> Result<CommandSuccess>
     ensure_dir(&matrix_dir)?;
     let mut target_results = Vec::new();
     let mut fail_fast_triggered = false;
+    let mut used_serials: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (index, target) in plan.iter().enumerate() {
         let target_started_at = now_rfc3339();
         let target_started = Instant::now();
@@ -437,6 +438,23 @@ pub async fn matrix(cli: &Cli, args: &AgentMatrixArgs) -> Result<CommandSuccess>
             }
         }
 
+        if let Some(serial) = target_result.serial.clone()
+            && !used_serials.insert(serial.clone())
+        {
+            target_result.failure_code = Some(ErrorCode::MatrixTargetInvalid.as_str().to_string());
+            target_result.failure_message = Some(format!(
+                "matrix targets alias the same device serial {serial}; pass only one of them"
+            ));
+            target_result.ended_at = now_rfc3339();
+            target_result.duration_ms = target_started.elapsed().as_millis() as u64;
+            target_result.cleanup = "not_acquired".to_string();
+            target_results.push(target_result);
+            write_target_report(&matrix_dir, index, target_results.last().unwrap())?;
+            if args.fail_fast {
+                fail_fast_triggered = true;
+            }
+            continue;
+        }
         if let Some(session_id) = &session_id
             && ctx.config.file.health.matrix_preflight
             && let Ok(session) = Session::load(&ctx.paths, session_id)
