@@ -90,7 +90,8 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
     let requested_session = ctx.session_arg.clone().or_else(|| {
         std::env::var("ANDROIDFORGE_SESSION")
             .ok()
-            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
     });
     let session_result = match requested_session.as_deref() {
         Some(id) => Session::load(&ctx.paths, id).map_err(|error| error.body().message.clone()),
@@ -104,6 +105,20 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
     };
     let mut session = session_result.as_ref().ok().cloned();
     let mut session_ignored = None;
+    if let Some(candidate) = &session
+        && matches!(
+            candidate.state,
+            SessionState::Released | SessionState::Failed | SessionState::Abandoned
+        )
+    {
+        let reason = format!(
+            "Session {} is {:?} (terminal); it is not available for this project.",
+            candidate.id, candidate.state
+        );
+        warnings.push(reason.clone());
+        session_ignored = Some(reason);
+        session = None;
+    }
     if let Some(candidate) = &session
         && let Some(project_root) = &candidate.project_root
         && !crate::context::same_project_root(
@@ -128,7 +143,8 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
     let explicit_serial = ctx.serial_arg.clone().or_else(|| {
         std::env::var("ANDROIDFORGE_SERIAL")
             .ok()
-            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
     });
     let requested_serial = explicit_serial
         .clone()
@@ -139,6 +155,7 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
     let lock_serial = session
         .as_ref()
         .and_then(|session| session.serial.as_deref())
+        .or(explicit_serial.as_deref())
         .or(ctx.config.file.project.default_device.as_deref());
     let mut lock_owner = None;
     if let Some(serial) = lock_serial {
@@ -155,25 +172,46 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
     // Validate a configured default AVD before next-actions can suggest it (#19).
     let mut validated_avd: Option<String> = ctx.config.file.project.default_avd.clone();
     if session.is_none()
-        && let Some(avd) = &validated_avd
-        && let Ok(manager) = ctx.emulator_manager()
-        && let Ok(avds) = manager.list_avds().await
+        && let Some(avd) = validated_avd.clone()
     {
-        let names: Vec<String> = avds.iter().map(|info| info.name.clone()).collect();
-        // Only a non-empty known list can prove absence; an empty list
-        // (no AVDs installed / fake toolchains) leaves the configured
-        // default untouched and lets ensure surface its own error.
-        let exists = names.is_empty() || names.iter().any(|name| name == avd);
-        if let Some(object) = project.as_object_mut() {
-            object.insert("preferred_avd_exists".to_string(), json!(exists));
-            object.insert("available_avds".to_string(), json!(names));
-        }
-        if !exists {
-            warnings.push(format!(
-                "project default_avd '{avd}' does not exist; available AVDs: {}",
-                names.join(", ")
-            ));
-            validated_avd = None;
+        match ctx.emulator_manager() {
+            Ok(manager) => match manager.list_avds().await {
+                Ok(avds) => {
+                    let names: Vec<String> = avds.iter().map(|info| info.name.clone()).collect();
+                    let exists = names.iter().any(|name| name == &avd);
+                    if let Some(object) = project.as_object_mut() {
+                        object.insert("preferred_avd_exists".to_string(), json!(exists));
+                        object.insert("available_avds".to_string(), json!(names.clone()));
+                    }
+                    if !exists {
+                        warnings.push(format!(
+                            "project default_avd '{avd}' does not exist; available AVDs: {}",
+                            names.join(", ")
+                        ));
+                        validated_avd = None;
+                    }
+                }
+                Err(error) => {
+                    if let Some(object) = project.as_object_mut() {
+                        object.insert("preferred_avd_exists".to_string(), json!(false));
+                    }
+                    warnings.push(format!(
+                        "could not verify project default_avd '{avd}': {}",
+                        error.body().message
+                    ));
+                    validated_avd = None;
+                }
+            },
+            Err(error) => {
+                if let Some(object) = project.as_object_mut() {
+                    object.insert("preferred_avd_exists".to_string(), json!(false));
+                }
+                warnings.push(format!(
+                    "could not verify project default_avd '{avd}': {}",
+                    error.body().message
+                ));
+                validated_avd = None;
+            }
         }
     }
 
@@ -279,7 +317,7 @@ pub async fn context(cli: &Cli, args: &ContextArgs) -> Result<CommandSuccess> {
     let device_value = if include("device") {
         match &device {
             Some(device) => json!({
-                "available": true,
+                "available": device.state.is_operational(),
                 "serial": device.serial,
                 "kind": device.kind,
                 "state": device.state,

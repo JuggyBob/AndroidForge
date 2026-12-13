@@ -45,6 +45,11 @@ use crate::context::CliContext;
 pub async fn execute(cli: &Cli) -> Result<CommandSuccess> {
     match &cli.command {
         Command::Doctor { capacity, command } => {
+            if *capacity && command.is_some() {
+                return Err(androidforge_core::error::ForgeError::invalid_argument(
+                    "doctor --capacity cannot be combined with a doctor subcommand",
+                ));
+            }
             if *capacity {
                 doctor::capacity(cli).await
             } else {
@@ -241,14 +246,65 @@ pub fn canonical_name(command: &Command) -> String {
         },
         Command::Capabilities => "capabilities".to_string(),
         Command::Mcp { .. } => "mcp".to_string(),
-        Command::Tools { .. } => "tools".to_string(),
-        Command::Schema { .. } => "schema".to_string(),
+        Command::Tools { command } => format!(
+            "tools.{}",
+            match command {
+                crate::cli::ToolsCommand::Schema(_) => "schema",
+                crate::cli::ToolsCommand::Catalog => "catalog",
+                crate::cli::ToolsCommand::Install { .. } => "install",
+                crate::cli::ToolsCommand::Status { .. } => "status",
+                crate::cli::ToolsCommand::Uninstall { .. } => "uninstall",
+            }
+        ),
+        Command::Schema { command } => format!(
+            "schema.{}",
+            match command {
+                crate::cli::SchemaCommand::List => "list",
+                crate::cli::SchemaCommand::Show { .. } => "show",
+            }
+        ),
         Command::Init(_) => "init".to_string(),
-        Command::Config { .. } => "config".to_string(),
+        Command::Config { command } => format!(
+            "config.{}",
+            match command {
+                crate::cli::ConfigCommand::Show => "show",
+                crate::cli::ConfigCommand::Validate => "validate",
+                crate::cli::ConfigCommand::Path => "path",
+            }
+        ),
         Command::Session { command } => format!("session.{}", session_name(command)),
         Command::Devices {
             command: crate::cli::DevicesCommand::Tag { command },
         } => format!("devices.tag.{}", devices_tag_name(command)),
+        Command::Devices {
+            command: crate::cli::DevicesCommand::Clock { command },
+        } => format!(
+            "devices.clock.{}",
+            match command {
+                crate::cli::DevicesClockCommand::Show => "show",
+                crate::cli::DevicesClockCommand::Set(_) => "set",
+            }
+        ),
+        Command::Devices {
+            command: crate::cli::DevicesCommand::Network { command },
+        } => format!(
+            "devices.network.{}",
+            match command {
+                crate::cli::DevicesNetworkCommand::Status => "status",
+                crate::cli::DevicesNetworkCommand::Airplane(_) => "airplane",
+                crate::cli::DevicesNetworkCommand::Speed(_)
+                | crate::cli::DevicesNetworkCommand::Delay(_) => "profile",
+            }
+        ),
+        Command::Devices {
+            command: crate::cli::DevicesCommand::Clipboard { command },
+        } => format!(
+            "devices.clipboard.{}",
+            match command {
+                crate::cli::DevicesClipboardCommand::Get => "get",
+                crate::cli::DevicesClipboardCommand::Set(_) => "set",
+            }
+        ),
         Command::Devices { command } => format!("devices.{}", devices_name(command)),
         Command::Artifacts { command } => match command {
             ArtifactsCommand::ScanSecrets(_) => "artifacts.scan-secrets".to_string(),
@@ -274,6 +330,22 @@ pub fn canonical_name(command: &Command) -> String {
         },
         Command::Ui { command } => format!("ui.{}", ui_name(command)),
         Command::Capture { command } => capture_name(command),
+        Command::Diagnostics {
+            command: crate::cli::DiagnosticsCommand::Logcat { command },
+        } => format!(
+            "diagnostics.logcat.{}",
+            match command {
+                crate::cli::LogcatCommand::Tail(_) => "tail",
+                crate::cli::LogcatCommand::Peek(_) => "peek",
+                crate::cli::LogcatCommand::Query(_) => "query",
+                crate::cli::LogcatCommand::Poll(_) => "poll",
+                crate::cli::LogcatCommand::CapturePoll(_) => "capture-poll",
+                crate::cli::LogcatCommand::Watch(_) => "watch",
+                crate::cli::LogcatCommand::Start(_) => "start",
+                crate::cli::LogcatCommand::Stop => "stop",
+                crate::cli::LogcatCommand::Status => "status",
+            }
+        ),
         Command::Diagnostics { command } => format!("diagnostics.{}", diagnostics_name(command)),
         Command::Notifications { command } => format!("notifications.{}", nested_name(command)),
         Command::Jobs { command } => format!("jobs.{}", nested_name(command)),

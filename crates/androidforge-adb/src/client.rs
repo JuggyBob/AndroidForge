@@ -137,6 +137,8 @@ pub struct AdbClient {
 /// session is discarded and respawned by the next caller.
 pub struct PersistentShell {
     serial: String,
+    server_socket: Option<String>,
+    session_token: u64,
     _child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
     reader: tokio::io::BufReader<tokio::process::ChildStdout>,
@@ -159,7 +161,7 @@ impl PersistentShell {
         max_output: usize,
     ) -> Result<(Vec<u8>, i32, bool)> {
         self.counter += 1;
-        let marker = format!("__AF_END_{}__", self.counter);
+        let marker = format!("__AF_END_{}_{}__", self.session_token, self.counter);
         let payload = format!("{script}\n__ec=$?; echo {marker}$__ec\n");
         self.stdin
             .write_all(payload.as_bytes())
@@ -190,8 +192,9 @@ impl PersistentShell {
                     ));
                 }
                 Ok(Ok(_)) => {
-                    if let Some(rest) = line.strip_prefix(&marker) {
-                        let code: i32 = rest.trim().parse().unwrap_or(-1);
+                    if let Some(rest) = line.trim().strip_prefix(&marker)
+                        && let Ok(code) = rest.trim().parse::<i32>()
+                    {
                         return Ok((out, code, truncated));
                     }
                     if out.len() + line.len() > max_output {
@@ -522,7 +525,12 @@ impl AdbClient {
         let effective_timeout = timeout.unwrap_or(self.default_timeout);
         let cap = max_output.unwrap_or(16 * 1024 * 1024);
         let mut slot = self.persistent_shell.lock().await;
-        let needs_spawn = slot.as_ref().is_none_or(|shell| shell.serial != serial);
+        // A clone retargeted at another remote ADB server shares this slot;
+        // respawn whenever serial OR server socket differs, never reuse a
+        // shell connected through a different adb server.
+        let needs_spawn = slot.as_ref().is_none_or(|shell| {
+            shell.serial != serial || shell.server_socket != self.adb_server_socket()
+        });
         if needs_spawn {
             *slot = Some(self.spawn_persistent_shell(serial).await?);
         }
@@ -585,8 +593,15 @@ impl AdbClient {
         let stdout = child.stdout.take().ok_or_else(|| {
             ForgeError::new(ErrorCode::Internal, "persistent shell stdout unavailable")
         })?;
+        let session_token = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ u64::from(std::process::id());
         Ok(PersistentShell {
             serial: serial.to_string(),
+            server_socket: self.adb_server_socket(),
+            session_token,
             _child: child,
             stdin,
             reader: tokio::io::BufReader::new(stdout),

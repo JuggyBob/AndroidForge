@@ -116,13 +116,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tools catalog failed" }
           if ($catalog.PSObject.Properties.Name -contains 'result') { $catalog = $catalog.result }
           $commands = @($catalog.commands).Count
-          if ($commands -ne 245) { throw "CLI catalog has $commands commands, expected 245" }
+          if ($commands -ne 248) { throw "CLI catalog has $commands commands, expected 248" }
 
           $tools = & $cli tools schema --format mcp --json | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw "tools schema failed" }
           if ($tools.PSObject.Properties.Name -contains 'result') { $tools = $tools.result }
           $toolCount = @($tools.tools).Count
-          if ($toolCount -ne 247) { throw "MCP schema has $toolCount tools, expected 247" }
+          if ($toolCount -ne 249) { throw "MCP schema has $toolCount tools, expected 249" }
 
           $schemas = @(Get-ChildItem crates/androidforge-schemas/schema -Filter *.json).Count
           if ($schemas -ne 41) { throw "crates/androidforge-schemas/schema has $schemas JSON files, expected 41" }
@@ -151,14 +151,29 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
           $sums = @(Get-Content dist/SHA256SUMS.txt)
           $assets = @('androidforge-cli-windows-x86_64.zip', 'androidforge-desktop-windows-x86_64.zip', 'androidforge-windows-x86_64-setup.exe', 'androidforge.exe', 'androidforge-desktop.exe')
+          $assetPaths = @{
+            'androidforge-cli-windows-x86_64.zip' = 'dist/androidforge-cli-windows-x86_64.zip'
+            'androidforge-desktop-windows-x86_64.zip' = 'dist/androidforge-desktop-windows-x86_64.zip'
+            'androidforge-windows-x86_64-setup.exe' = 'dist/androidforge-windows-x86_64-setup.exe'
+            'androidforge.exe' = 'target/release/androidforge.exe'
+            'androidforge-desktop.exe' = 'target/release/androidforge-desktop.exe'
+          }
+          $desktopHash = $null
           foreach ($asset in $assets) {
             $line = $sums | Where-Object { $_ -match "\s+$([regex]::Escape($asset))$" } | Select-Object -First 1
             if (-not $line) { throw "SHA256SUMS.txt has no entry for $asset" }
+            $expected = ($line -split '\s+')[0].ToLower()
+            $actual = (Get-FileHash $assetPaths[$asset] -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $expected) { throw "SHA256SUMS.txt entry for $asset does not match the built file" }
+            if ($asset -eq 'androidforge-desktop-windows-x86_64.zip') { $desktopHash = $actual }
           }
           $scoop = Get-Content packaging/scoop/androidforge.json -Raw | ConvertFrom-Json
           $scoopHash = [string]$scoop.architecture.'64bit'.hash
           if ($scoopHash -notmatch '^[a-fA-F0-9]{64}$') {
             throw "Scoop hash '$scoopHash' is not a 64-hex SHA-256"
+          }
+          if ($scoopHash.ToLower() -ne $desktopHash) {
+            throw "Scoop hash does not match the built androidforge-desktop-windows-x86_64.zip; refresh packaging/scoop/androidforge.json from the published asset hash"
           }
           Write-Host "Asset checksum completeness verified for v$version"
 
@@ -220,16 +235,22 @@ jobs:
           }
           $release = gh release view $tag --json assets | ConvertFrom-Json
           $checked = 0
-          foreach ($asset in $release.assets) {
-            $expected = $sums[$asset.name]
-            if (-not $expected) { continue }
+          foreach ($name in $sums.Keys) {
+            $asset = $release.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
+            if (-not $asset) { throw "published release is missing expected asset $name" }
             $digest = ([string]$asset.digest).Replace('sha256:', '').ToLower()
-            if ($digest -and $digest -ne $expected) {
-              throw "published asset $($asset.name) digest $digest does not match SHA256SUMS.txt $expected"
+            if (-not $digest) { throw "published asset $name carries no sha256 digest" }
+            if ($digest -ne $sums[$name]) {
+              throw "published asset $name digest $digest does not match SHA256SUMS.txt $($sums[$name])"
             }
             $checked++
           }
-          if ($checked -lt 1) { throw "no published asset digests could be verified" }
+          foreach ($asset in $release.assets) {
+            if (-not $sums.ContainsKey($asset.name) -and $asset.name -notlike 'androidforge-screenshots-*') {
+              throw "unexpected published asset $($asset.name) is not listed in SHA256SUMS.txt"
+            }
+          }
+          if ($checked -ne $sums.Count) { throw "expected $($sums.Count) verified published assets, checked $checked" }
           Write-Host "Published asset digests match SHA256SUMS.txt ($checked checked)"
 
   publish-crates:

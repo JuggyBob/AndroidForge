@@ -78,6 +78,13 @@ pub fn decode_reader<R: Read + Seek>(reader: R, source: &str) -> Result<Image> {
     let buffer_size = reader
         .output_buffer_size()
         .ok_or_else(|| malformed(source, "declares an unsupported PNG buffer size"))?;
+    const MAX_PNG_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+    if buffer_size > MAX_PNG_BUFFER_BYTES {
+        return Err(malformed(
+            source,
+            format!("declares an oversized PNG buffer ({buffer_size} bytes)"),
+        ));
+    }
     let mut buffer = vec![0u8; buffer_size];
     let info = reader
         .next_frame(&mut buffer)

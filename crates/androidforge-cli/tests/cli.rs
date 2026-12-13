@@ -6174,7 +6174,7 @@ fn jsonl_scenario_run_streams_iterations_before_the_summary() {
     for (index, value) in values[..2].iter().enumerate() {
         assert_eq!(value["event"], "iteration");
         assert_eq!(value["iteration"], serde_json::json!(index as u64 + 1));
-        assert_eq!(value["status"], "passed");
+        assert_eq!(value["status"], "planned");
         assert!(value["duration_ms"].is_number());
         assert!(value["steps"].is_array());
         assert!(value.get("result").is_none(), "no duplicated full result");

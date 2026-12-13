@@ -138,12 +138,14 @@ async fn run() -> i32 {
                     .count()
                     == 0
             });
-            let unsupported =
-                cli.stats || cli.fields.is_some() || compact::resolve(&cli).is_compact();
+            let unsupported = cli.stats
+                || cli.echo_commands
+                || cli.fields.is_some()
+                || compact::resolve(&cli).is_compact();
             if fields_empty || unsupported {
                 let error = ForgeError::new(
                     ErrorCode::InvalidArgument,
-                    "--stats/--fields/--output-profile are not supported with streaming commands (logcat watch, run events)",
+                    "--stats/--fields/--output-profile/--echo-commands are not supported with streaming commands (logcat watch, run events)",
                 )
                 .with_suggestion("Streaming output is written verbatim; drop the envelope flags or use the non-streaming form of the command.");
                 eprintln!("[androidforge] {}", error.message());
@@ -250,7 +252,7 @@ async fn run() -> i32 {
             compact::apply_success(&mut success, plan);
             let exit_code = success.exit_code;
             if let Err(error) = emit_success(output.clone(), &success) {
-                let _ = emit_error(
+                let _ = androidforge_core::output::emit_error_with_commands(
                     output,
                     &command_name,
                     &error,
@@ -258,6 +260,7 @@ async fn run() -> i32 {
                     success.session_id.clone(),
                     success.device_serial.clone(),
                     success.run_id.clone(),
+                    success.commands_run.clone(),
                 );
                 return error.exit_code();
             }
@@ -281,7 +284,12 @@ async fn run() -> i32 {
                 .get("run_id")
                 .and_then(|value| value.as_str())
                 .map(str::to_string);
-            if let Err(write_error) = emit_error(
+            let recorded_commands = if cli.echo_commands {
+                androidforge_process::drain_recorded_commands()
+            } else {
+                Vec::new()
+            };
+            if let Err(write_error) = androidforge_core::output::emit_error_with_commands(
                 output,
                 &command_name,
                 &error,
@@ -289,6 +297,7 @@ async fn run() -> i32 {
                 session,
                 device,
                 run,
+                recorded_commands,
             ) {
                 eprintln!("[androidforge] could not emit structured error: {write_error}");
             }

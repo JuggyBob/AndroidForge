@@ -18,6 +18,7 @@ pub const SECRET_SCAN_MAX_FINDINGS: usize = 100;
 pub enum SecretKind {
     KeyValue,
     Bearer,
+    Basic,
     PrivateKey,
     AwsAccessKey,
     GitHubToken,
@@ -32,6 +33,7 @@ impl SecretKind {
         match self {
             Self::KeyValue => "key_value",
             Self::Bearer => "bearer_token",
+            Self::Basic => "basic_auth",
             Self::PrivateKey => "private_key",
             Self::AwsAccessKey => "aws_access_key",
             Self::GitHubToken => "github_token",
@@ -47,6 +49,7 @@ impl SecretKind {
         match self {
             Self::KeyValue => "key=value [REDACTED]".to_string(),
             Self::Bearer => "Bearer [REDACTED]".to_string(),
+            Self::Basic => "Basic [REDACTED]".to_string(),
             Self::PrivateKey => "-----BEGIN PRIVATE KEY----- [REDACTED]".to_string(),
             Self::AwsAccessKey => format!("AKIA[REDACTED] ({byte_len} bytes)"),
             Self::GitHubToken => format!("github token [REDACTED] ({byte_len} bytes)"),
@@ -109,9 +112,26 @@ const DEFAULT_PATTERNS: &[(&str, bool, SecretKind)] = &[
         SecretKind::KeyValue,
     ),
     (
-        r"(?i)((?:bearer\s+)[A-Za-z0-9._~+/=-]{8,})",
+        r"(?i)((?:bearer\s+))([A-Za-z0-9._~+/=-]{8,})",
         false,
         SecretKind::Bearer,
+    ),
+    (
+        r"(?i)((?:basic\s+))([A-Za-z0-9+/=]{8,})",
+        false,
+        SecretKind::Basic,
+    ),
+    // URL userinfo credentials: scheme://user[:password]@host
+    (
+        r#"(?i)((?:[a-z][a-z0-9+.-]*://))([^\s/@:'"]+(?::[^\s/@'"]*)?)(@)"#,
+        false,
+        SecretKind::KeyValue,
+    ),
+    // Pairing codes in log/text form (argv form is handled by not echoing it).
+    (
+        r"(?i)((?:pairing[_ -]?code|pair[_ -]?code)\s*[:=]?\s*)(\d{6})",
+        false,
+        SecretKind::KeyValue,
     ),
     (
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
@@ -717,8 +737,44 @@ fn is_benign_finding_match(text: &str, finding: &SecretFinding) -> bool {
 /// values and preserved boolean attributes. Values are never retained:
 /// findings carry only the safe preview from [`SecretFinding`].
 pub fn export_residue_findings(text: &str, redactor: &Redactor) -> Vec<SecretFinding> {
-    redactor
-        .scan_secrets(text)
+    if text.len() <= SECRET_SCAN_MAX_BYTES {
+        return redactor
+            .scan_secrets(text)
+            .into_iter()
+            .filter(|finding| !is_benign_finding_match(text, finding))
+            .collect();
+    }
+    // Scan in windows past the single-scan cap so a secret beyond 1 MiB is
+    // not silently passed as clean; offsets are rebased to the full text and
+    // window-boundary duplicates are collapsed.
+    let window = SECRET_SCAN_MAX_BYTES / 2;
+    let mut findings: Vec<SecretFinding> = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut end = (start + window).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        for mut finding in redactor.scan_secrets(&text[start..end]) {
+            finding.start += start;
+            finding.end += start;
+            if findings
+                .iter()
+                .any(|seen| seen.start == finding.start && seen.end == finding.end)
+            {
+                continue;
+            }
+            findings.push(finding);
+            if findings.len() >= SECRET_SCAN_MAX_FINDINGS {
+                break;
+            }
+        }
+        if findings.len() >= SECRET_SCAN_MAX_FINDINGS || end >= text.len() {
+            break;
+        }
+        start = end;
+    }
+    findings
         .into_iter()
         .filter(|finding| !is_benign_finding_match(text, finding))
         .collect()
@@ -824,7 +880,7 @@ pub fn sanitize_export_value(
                         sanitized_key.text
                     };
                     // Sensitive-key handling below applies to the merge target value.
-                    let normalized_new = new_key.to_ascii_lowercase().replace(['-', ' '], "_");
+                    let normalized_new = normalize_sensitive_key(&new_key);
                     if is_sensitive_key(&new_key) {
                         if !matches!(item, Value::Bool(_) | Value::Null) {
                             item = Value::String("[REDACTED]".to_string());
@@ -879,8 +935,43 @@ pub fn sanitize_export_value(
     stats
 }
 
+fn normalize_sensitive_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 4);
+    let chars: Vec<char> = key.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if matches!(ch, '-' | ' ') {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() {
+            let prev = if index == 0 {
+                None
+            } else {
+                Some(chars[index - 1])
+            };
+            let next_lower = chars
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_lowercase());
+            let boundary = prev.is_some_and(|prev| {
+                prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_lower)
+            });
+            if boundary && !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
 fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase().replace(['-', ' '], "_");
+    let normalized = normalize_sensitive_key(key);
     matches!(
         normalized.as_str(),
         "password"

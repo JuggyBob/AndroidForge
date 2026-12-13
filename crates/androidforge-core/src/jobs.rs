@@ -310,7 +310,19 @@ impl JobRecord {
         let id = self.id.clone();
         let updated = update_job(paths, &id, |disk| {
             if disk.is_terminal() {
-                return Ok(());
+                return Err(ForgeError::invalid_argument(format!(
+                    "job '{id}' is already {} and cannot be run again",
+                    disk.status.as_str()
+                )));
+            }
+            if disk.status == JobStatus::Running
+                && let (Some(existing), Some(new_pid)) = (disk.pid, pid)
+                && existing != new_pid
+            {
+                return Err(ForgeError::new(
+                    ErrorCode::DeviceBusy,
+                    format!("job '{id}' is already running with pid {existing}"),
+                ));
             }
             if disk.status == JobStatus::Queued {
                 disk.status = JobStatus::Running;
@@ -375,15 +387,25 @@ impl JobRecord {
             &redact_text(&Redactor::default(), &note.into()),
             MAX_NOTE_CHARS,
         );
-        if !note.is_empty() && !self.progress_notes.contains(&note) {
-            self.progress_notes.push(note);
-            if self.progress_notes.len() > MAX_PROGRESS_NOTES {
-                let excess = self.progress_notes.len() - MAX_PROGRESS_NOTES;
-                self.progress_notes.drain(0..excess);
+        let id = self.id.clone();
+        let updated = update_job(paths, &id, |disk| {
+            if disk.is_terminal() {
+                return Err(ForgeError::invalid_argument(format!(
+                    "job '{id}' is already {} and cannot accept progress notes",
+                    disk.status.as_str()
+                )));
             }
-        }
-        self.touch();
-        self.save(paths)
+            if !note.is_empty() && !disk.progress_notes.contains(&note) {
+                disk.progress_notes.push(note.clone());
+                if disk.progress_notes.len() > MAX_PROGRESS_NOTES {
+                    let excess = disk.progress_notes.len() - MAX_PROGRESS_NOTES;
+                    disk.progress_notes.drain(0..excess);
+                }
+            }
+            Ok(())
+        })?;
+        *self = updated;
+        Ok(())
     }
 }
 

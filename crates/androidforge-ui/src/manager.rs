@@ -246,6 +246,12 @@ pub struct BoundsStabilityResult {
     pub stable_for_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GestureKind {
+    Tap,
+    LongPress,
+}
+
 #[derive(Debug, Clone)]
 pub struct UiManager {
     pub adb: AdbClient,
@@ -717,7 +723,7 @@ impl UiManager {
     ) -> Result<TapResult> {
         let hierarchy = &selection.hierarchy;
         let node = selection.selected_node();
-        let (target, ancestor) = self.tap_target(hierarchy, node)?;
+        let (target, ancestor) = self.tap_target_for(hierarchy, node, GestureKind::LongPress)?;
         let (x, y) = target.bounds.center();
         let display = self.display_size(serial, hierarchy.rotation).await;
         self.validate_point(serial, x, y, display)?;
@@ -741,7 +747,7 @@ impl UiManager {
                 y as u32,
                 x as u32,
                 y as u32,
-                duration_ms.max(1) as u32,
+                duration_ms.max(1).min(u64::from(u32::MAX)) as u32,
             )
             .await?;
         Ok(TapResult {
@@ -878,12 +884,28 @@ impl UiManager {
         clear: bool,
         hide_keyboard: bool,
     ) -> Result<TextResult> {
+        let mut tapped_root: Option<String> = None;
         if let Some(selector) = selector {
-            self.tap(serial, selector).await?;
+            let tap_result = self.tap(serial, selector).await?;
+            tapped_root = Some(
+                tap_result
+                    .ancestor
+                    .as_ref()
+                    .map(|ancestor| ancestor.path.clone())
+                    .unwrap_or_else(|| tap_result.matched.path.clone()),
+            );
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        self.text_impl(serial, text, clear, hide_keyboard, selector.is_some(), None)
-            .await
+        self.text_impl(
+            serial,
+            text,
+            clear,
+            hide_keyboard,
+            selector.is_some(),
+            None,
+            tapped_root,
+        )
+        .await
     }
 
     /// Enter text into the node identified by a previous observation. The tap
@@ -917,8 +939,16 @@ impl UiManager {
         };
         self.tap_selection(serial, selection).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        self.text_impl(serial, text, clear, hide_keyboard, true, Some(expected))
-            .await
+        self.text_impl(
+            serial,
+            text,
+            clear,
+            hide_keyboard,
+            true,
+            Some(expected),
+            None,
+        )
+        .await
     }
 
     /// Clear the field identified by a previous observation. Identity and
@@ -931,6 +961,7 @@ impl UiManager {
         self.text_expected(serial, expected, "", true, false).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn text_impl(
         &self,
         serial: &str,
@@ -939,6 +970,7 @@ impl UiManager {
         hide_keyboard: bool,
         targeted: bool,
         expected: Option<&crate::reference::NodeExpectation>,
+        tapped_root: Option<String>,
     ) -> Result<TextResult> {
         let mut notes = Vec::new();
         let (hierarchy, focused_id, keyboard_visible) =
@@ -969,6 +1001,26 @@ impl UiManager {
             .with_suggestion("AndroidForge will not send text to an unverified field.")
             .device(serial.to_string()));
         }
+        if let Some(root_path) = &tapped_root {
+            let focused_ok = focused_node.path == *root_path
+                || focused_node.path.starts_with(&format!("{root_path}."));
+            if !focused_ok {
+                return Err(ForgeError::new(
+                    ErrorCode::ElementIdentityChanged,
+                    "text input would go to a different field than the tapped element",
+                )
+                .with_context_string("tapped_path", root_path.clone())
+                .with_context_string("focused_path", focused_node.path.clone())
+                .with_context(
+                    "focused_node",
+                    serde_json::to_value(UiMatch::from_node(&hierarchy, 0, &focused_node))
+                        .unwrap_or(Value::Null),
+                )
+                .with_suggestion("The tapped element did not focus an editable field inside it. Observe again and target the field directly.")
+                .with_suggestion("AndroidForge will not send text to an unverified field.")
+                .device(serial.to_string()));
+            }
+        }
         let mut before_text = focused_node.text.clone();
         if focused_node.text_is_hint() {
             if !before_text.as_deref().unwrap_or("").is_empty() {
@@ -979,6 +1031,41 @@ impl UiManager {
             }
             before_text = None;
         }
+        // Validate BEFORE any destructive clear: a rejected text must never
+        // leave the field emptied. In cadence mode validate per character
+        // (newline maps to KEYCODE_ENTER; other control chars rejected);
+        // in bulk mode the whole-text escape below decides.
+        let cadence_enabled = self.text_cadence_ms.is_some_and(|ms| ms > 0);
+        let encoded = if cadence_enabled {
+            for ch in text.chars() {
+                if ch == '\n' {
+                    continue;
+                }
+                if ch.is_control() {
+                    return Err(ForgeError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "control character U+{:04X} cannot be typed in cadence mode",
+                            ch as u32
+                        ),
+                    )
+                    .device(serial.to_string()));
+                }
+                if keycode_for_char(ch).is_none() {
+                    escape_input_text(&ch.to_string()).map_err(|message| {
+                        ForgeError::new(ErrorCode::InvalidArgument, message)
+                            .device(serial.to_string())
+                    })?;
+                }
+            }
+            String::new()
+        } else {
+            escape_input_text(text).map_err(|message| {
+                ForgeError::new(ErrorCode::InvalidArgument, message)
+                    .with_suggestion("Use `androidforge adb shell input ...` for text that the standard input command cannot represent.")
+                    .device(serial.to_string())
+            })?
+        };
         let mut cleared = false;
         let mut placeholder_unchanged = false;
         if clear {
@@ -986,12 +1073,6 @@ impl UiManager {
                 .clear_focused_field(serial, &focused_node, &mut notes)
                 .await?;
         }
-
-        let encoded = escape_input_text(text).map_err(|message| {
-            ForgeError::new(ErrorCode::InvalidArgument, message)
-                .with_suggestion("Use `androidforge adb shell input ...` for text that the standard input command cannot represent.")
-                .device(serial.to_string())
-        })?;
         let mut output_notes = Vec::new();
         if !text.is_empty() && self.text_cadence_ms.is_some_and(|ms| ms > 0) {
             // IME-cadence mode: one input invocation per character with a
@@ -1041,7 +1122,14 @@ impl UiManager {
                 ErrorCode::TextVerificationFailed,
                 "text was sent, but no UI field is focused afterward",
             )
-            .with_context_string("requested_text", text.to_string())
+            .with_context_string(
+                "requested_text",
+                if focused_node.password {
+                    "[password]".to_string()
+                } else {
+                    text.to_string()
+                },
+            )
             .with_suggestion("The field may have lost focus or the screen changed.")
             .with_suggestion("Run `androidforge ui dump` and inspect the current screen.")
             .device(serial.to_string()));
@@ -1086,6 +1174,7 @@ impl UiManager {
                     }
                 }
             } else {
+                let input_stderr = output_notes.join("; ");
                 notes.extend(output_notes);
                 return Err(ForgeError::new(
                     ErrorCode::TextVerificationFailed,
@@ -1124,6 +1213,7 @@ impl UiManager {
                     "note",
                     "The IME may have dropped unsupported characters, or the field transformed the input.",
                 )
+                .with_context_string("input_stderr", input_stderr)
                 .with_suggestion("Verify the text with `androidforge ui find --text ...`.")
                 .with_suggestion("Use --clear when replacing existing field contents.")
                 .with_suggestion("Non-ASCII text support depends on the device IME; inspect the focused field.")
@@ -1141,13 +1231,19 @@ impl UiManager {
             }
         }
 
+        notes.extend(output_notes);
+        let is_password_field = focused_node.password || focused_after.password;
         Ok(TextResult {
-            text: text.to_string(),
+            text: if is_password_field {
+                "[password]".to_string()
+            } else {
+                text.to_string()
+            },
             cleared,
             verified,
             focused: UiMatch::from_node(&hierarchy_after, 0, focused_after),
-            before_text,
-            after_text,
+            before_text: if is_password_field { None } else { before_text },
+            after_text: if is_password_field { None } else { after_text },
             keyboard_was_visible: keyboard_visible,
             keyboard_hidden,
             notes,
@@ -1967,13 +2063,32 @@ impl UiManager {
                 "pinch separations must be positive",
             ));
         }
+        if center_x < 0 || center_y < 0 {
+            return Err(ForgeError::invalid_argument(
+                "pinch centre must be non-negative",
+            ));
+        }
+        if steps == 0 || steps > 200 {
+            return Err(ForgeError::invalid_argument(
+                "pinch steps must be between 1 and 200",
+            ));
+        }
         let (device, max_x, max_y) = self.discover_touch(serial).await?;
-        let (disp_w, disp_h) = self
-            .adb
-            .display_size(serial)
-            .await
-            .map(|(w, h)| (w as i32, h as i32))
-            .unwrap_or((1080, 2400));
+        let (disp_w, disp_h) = match self.adb.display_size(serial).await {
+            Some((w, h)) => (w as i32, h as i32),
+            None => {
+                return Err(ForgeError::new(
+                    ErrorCode::UnsupportedOperation,
+                    "pinch requires a readable display size",
+                )
+                .device(serial.to_string()));
+            }
+        };
+        if center_x >= disp_w.max(1) || center_y >= disp_h.max(1) {
+            return Err(ForgeError::invalid_argument(format!(
+                "pinch centre ({center_x},{center_y}) is outside the display {disp_w}x{disp_h}"
+            )));
+        }
         let scale = |x: i32, max: i32, disp: i32| {
             if disp > 0 {
                 (x as i64 * max as i64 / disp as i64) as i32
@@ -1985,7 +2100,12 @@ impl UiManager {
         let cy = scale(center_y, max_y, disp_h);
         let start = scale(start_sep, max_x, disp_w);
         let end = scale(end_sep, max_x, disp_w);
-        let frames = pinch_frames(cx, cy, start, end, steps.max(1));
+        if !(1..=max_x).contains(&start) || !(1..=max_x).contains(&end) {
+            return Err(ForgeError::invalid_argument(
+                "pinch separations exceed the touchscreen range",
+            ));
+        }
+        let frames = pinch_frames(cx, cy, start, end, steps);
         let mut script = String::new();
         for (index, frame) in frames.iter().enumerate() {
             if index > 0 {
@@ -1999,7 +2119,7 @@ impl UiManager {
             .shell_args(
                 serial,
                 &["sh".to_string(), "-c".to_string(), script],
-                Some(Duration::from_secs(30)),
+                Some(Duration::from_millis(steps as u64 * 50 + 30_000)),
                 None,
             )
             .await?;
@@ -2032,7 +2152,15 @@ impl UiManager {
                 if !device.is_empty() && max_x.is_some() && max_y.is_some() {
                     break;
                 }
-                device = rest.split(':').next().unwrap_or("").trim().to_string();
+                // getevent prints "add device 1: /dev/input/event6 ...":
+                // the token after the first colon is the device path.
+                device = rest
+                    .split_once(':')
+                    .map(|(_, path)| path.split_whitespace().next().unwrap_or("").to_string())
+                    .unwrap_or_default();
+                if !device.starts_with("/dev/input/event") {
+                    device = String::new();
+                }
                 max_x = None;
                 max_y = None;
             } else if trimmed.contains("ABS_MT_POSITION_X") {
@@ -2090,23 +2218,51 @@ impl UiManager {
                 )
                 .await
             {
-                let mut best: Option<u128> = None;
-                for line in output.stdout_text().lines() {
+                let text = output.stdout_text();
+                // Resolve columns from the CSV header (positions differ by
+                // Android generation); fall back to dialect defaults by
+                // row width. Header names: FrameCompleted, HandleInputStart.
+                let mut completed_idx: Option<usize> = None;
+                let mut handle_idx: Option<usize> = None;
+                for line in text.lines() {
                     let cols: Vec<&str> = line.trim().split(',').collect();
-                    if cols.len() < 15 {
-                        continue;
+                    if let Some(pos) = cols.iter().position(|n| n.trim() == "FrameCompleted") {
+                        completed_idx = Some(pos);
                     }
-                    let completed = cols[14].trim().parse::<u128>().ok();
-                    let newest_input = cols[5].trim().parse::<u128>().ok();
-                    if let (Some(completed), Some(newest_input)) = (completed, newest_input)
-                        && completed > tap_uptime_ns
-                        && newest_input >= tap_uptime_ns.saturating_sub(50_000_000)
-                    {
-                        best = Some(best.map_or(completed, |current| current.min(completed)));
+                    if let Some(pos) = cols.iter().position(|n| n.trim() == "HandleInputStart") {
+                        handle_idx = Some(pos);
+                    }
+                    if completed_idx.is_some() && handle_idx.is_some() {
+                        break;
                     }
                 }
-                if let Some(frame_completed) = best {
-                    return Some(((frame_completed - tap_uptime_ns) / 1_000_000) as u64);
+                for line in text.lines() {
+                    let cols: Vec<&str> = line.trim().split(',').collect();
+                    let (completed_col, handle_col) = match (completed_idx, handle_idx) {
+                        (Some(c), Some(h)) => (c, h),
+                        _ if cols.len() >= 17 => (16, 5),
+                        _ if cols.len() >= 14 => (13, 4),
+                        _ => continue,
+                    };
+                    let Some(completed_raw) = cols.get(completed_col) else {
+                        continue;
+                    };
+                    let Some(handle_raw) = cols.get(handle_col) else {
+                        continue;
+                    };
+                    let completed = completed_raw.trim().parse::<u128>().ok();
+                    let handle_input = handle_raw.trim().parse::<u128>().ok();
+                    if let (Some(completed), Some(handle_input)) = (completed, handle_input)
+                        && completed != 0
+                        && completed != i64::MAX as u128
+                        && handle_input != 0
+                        && completed > tap_uptime_ns
+                        && handle_input >= tap_uptime_ns
+                    {
+                        // First qualifying frame, device-side span: immune
+                        // to host transit and clock-domain mismatch.
+                        return Some(((completed - handle_input) / 1_000_000) as u64);
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2165,6 +2321,9 @@ impl UiManager {
         })
     }
 
+    /// Gesture kind for target resolution: tap requires clickable (or
+    /// editable), long-press requires long-clickable. See resolve below.
+    ///
     /// Resolve the node a tap (or long-press, which shares this path) will
     /// actually dispatch to, failing closed with E_ELEMENT_OBSCURED when a
     /// later, unrelated visible node covers that target centre.
@@ -2182,7 +2341,16 @@ impl UiManager {
         hierarchy: &'a UiHierarchy,
         node: &'a UiNode,
     ) -> Result<(&'a UiNode, Option<&'a UiNode>)> {
-        let (target, ancestor) = self.resolve_tap_target(hierarchy, node)?;
+        self.tap_target_for(hierarchy, node, GestureKind::Tap)
+    }
+
+    fn tap_target_for<'a>(
+        &self,
+        hierarchy: &'a UiHierarchy,
+        node: &'a UiNode,
+        kind: GestureKind,
+    ) -> Result<(&'a UiNode, Option<&'a UiNode>)> {
+        let (target, ancestor) = self.resolve_tap_target_for(hierarchy, node, kind)?;
         let covering = hierarchy.covering_nodes(target);
         if covering.is_empty() {
             return Ok((target, ancestor));
@@ -2241,17 +2409,66 @@ impl UiManager {
         Err(error)
     }
 
-    fn resolve_tap_target<'a>(
+    fn resolve_tap_target_for<'a>(
         &self,
         hierarchy: &'a UiHierarchy,
         node: &'a UiNode,
+        kind: GestureKind,
     ) -> Result<(&'a UiNode, Option<&'a UiNode>)> {
+        let kind_ok = |candidate: &UiNode| match kind {
+            GestureKind::Tap => candidate.clickable,
+            GestureKind::LongPress => candidate.long_clickable,
+        };
         if node.visible() && (node.clickable || node.long_clickable) {
+            let editable_tap = matches!(kind, GestureKind::Tap) && node.editable_like();
+            if kind_ok(node) || editable_tap || self.allow_non_clickable {
+                if hierarchy.has_disabled_ancestor(node) {
+                    return Err(ForgeError::new(
+                        ErrorCode::ElementNotActionable,
+                        "the matched element is inside a disabled ancestor; the touch would be dropped",
+                    )
+                    .with_context(
+                        "element",
+                        serde_json::to_value(UiMatch::from_node(hierarchy, 0, node))
+                            .unwrap_or(Value::Null),
+                    )
+                    .with_suggestion("Target an element outside the disabled subtree, or wait until it is enabled."));
+                }
+                return Ok((node, None));
+            }
+            let (message, suggestion) = match kind {
+                GestureKind::Tap => (
+                    "the matched element is long-clickable only; a tap would be a silent no-op",
+                    "Use a long-press for this element, or pass --allow-non-clickable to dispatch a raw coordinate tap anyway.",
+                ),
+                GestureKind::LongPress => (
+                    "the matched element is clickable only; a long-press swipe would fire a click instead",
+                    "Use a tap for this element, or pass --allow-non-clickable to dispatch the raw gesture anyway.",
+                ),
+            };
+            return Err(ForgeError::new(ErrorCode::ElementNotActionable, message)
+                .with_context(
+                    "element",
+                    serde_json::to_value(UiMatch::from_node(hierarchy, 0, node))
+                        .unwrap_or(Value::Null),
+                )
+                .with_suggestion(suggestion));
+        }
+        // Editable fields are actionable by definition for tap/text: test
+        // them BEFORE the clickable-ancestor branch so an EditText inside a
+        // clickable card is tapped at its own centre, not the card centre.
+        if matches!(kind, GestureKind::Tap)
+            && node.visible()
+            && node.enabled
+            && node.editable_like()
+            && !hierarchy.has_disabled_ancestor(node)
+        {
             return Ok((node, None));
         }
         if self.tap_clickable_ancestor
             && let Some(ancestor) = hierarchy.actionable_ancestor(node)
             && ancestor.visible()
+            && kind_ok(ancestor)
         {
             if ancestor.enabled {
                 return Ok((ancestor, Some(ancestor)));
@@ -2289,17 +2506,6 @@ impl UiManager {
             .with_suggestion(
                 "Target an enabled action directly, or wait until the ancestor is enabled. AndroidForge will not tap a disabled ancestor.",
             ));
-        }
-        // An editable field is actionable by definition: tapping its centre
-        // focuses it (this is how ui text reaches its target). Many
-        // EditText/TextField nodes report clickable=false with no clickable
-        // ancestor, so fail-closed tap logic must not reject them here.
-        if node.visible()
-            && node.enabled
-            && node.editable_like()
-            && !hierarchy.has_disabled_ancestor(node)
-        {
-            return Ok((node, None));
         }
         if node.visible() && self.allow_non_clickable {
             return Ok((node, None));
@@ -2433,13 +2639,14 @@ impl UiManager {
         node: &UiNode,
         notes: &mut Vec<String>,
     ) -> Result<(bool, bool)> {
-        let Some(current) = node.text.clone() else {
-            return Ok((false, false));
-        };
-        if current.is_empty() {
+        let current = node.text.clone().unwrap_or_default();
+        // Password fields often report empty/masked text; never treat that
+        // as "already clear" (the old secret would silently prefix the new
+        // one). Always run the over-delete below for password fields.
+        if !node.password && current.is_empty() {
             return Ok((false, false));
         }
-        if node.text_is_hint() {
+        if !node.password && node.text_is_hint() {
             notes.push(
                 "the field only contains its hint/placeholder; no deletion was necessary"
                     .to_string(),
@@ -2448,7 +2655,12 @@ impl UiManager {
         }
         self.adb.keyevent(serial, "KEYCODE_MOVE_END", None).await?;
         let delete_count = if node.password {
-            current.chars().count().clamp(64, 300)
+            let reported = current.chars().count();
+            if reported == 0 {
+                64
+            } else {
+                reported.clamp(64, 300)
+            }
         } else {
             current.chars().count().min(300)
         };
@@ -2475,6 +2687,17 @@ impl UiManager {
             return Ok((false, false));
         }
         if let Some(after_node) = focused_after {
+            if after_node.path != node.path
+                || after_node.class != node.class
+                || after_node.resource_id != node.resource_id
+            {
+                return Err(ForgeError::new(
+                    ErrorCode::TextVerificationFailed,
+                    "the focused field changed during clear; refusing to report success for the wrong field",
+                )
+                .with_suggestion("Tap the intended field again and retry.")
+                .device(serial.to_string()));
+            }
             if after_node.text_is_placeholder_after_clear() {
                 if !after_node.text.as_deref().unwrap_or("").is_empty() {
                     notes.push(
@@ -2681,20 +2904,22 @@ fn pinch_frames(
             (0, 0, 0),
         ]
     };
+    let clamp_pos = |value: i64| value.clamp(0, i32::MAX as i64) as i32;
     frames.push({
-        let mut first = down(0, cx - start_sep / 2, 100);
-        first.extend(down(1, cx + start_sep / 2, 101));
+        let mut first = down(0, clamp_pos(cx as i64 - start_sep as i64 / 2), 100);
+        first.extend(down(1, clamp_pos(cx as i64 + start_sep as i64 / 2), 101));
         first
     });
     for step in 1..=steps {
-        let sep = start_sep + (end_sep - start_sep) * step as i32 / steps as i32;
+        let sep = start_sep as i64
+            + (end_sep as i64 - start_sep as i64) * step as i64 / steps.max(1) as i64;
         frames.push(vec![
             (3, SLOT, 0),
-            (3, POS_X, cx - sep / 2),
+            (3, POS_X, clamp_pos(cx as i64 - sep / 2)),
             (3, POS_Y, cy),
             (0, 0, 0),
             (3, SLOT, 1),
-            (3, POS_X, cx + sep / 2),
+            (3, POS_X, clamp_pos(cx as i64 + sep / 2)),
             (3, POS_Y, cy),
             (0, 0, 0),
         ]);

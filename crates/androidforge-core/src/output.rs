@@ -360,6 +360,29 @@ pub fn emit_error(
     device_serial: Option<String>,
     run_id: Option<String>,
 ) -> Result<()> {
+    emit_error_with_commands(
+        options,
+        command,
+        error,
+        duration_ms,
+        session_id,
+        device_serial,
+        run_id,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_error_with_commands(
+    options: OutputOptions,
+    command: &str,
+    error: &ForgeError,
+    duration_ms: u64,
+    session_id: Option<String>,
+    device_serial: Option<String>,
+    run_id: Option<String>,
+    commands_run: Vec<String>,
+) -> Result<()> {
     let mut body = error.body().clone();
     if body.command.is_none() {
         body.command = Some(command.to_string());
@@ -386,7 +409,7 @@ pub fn emit_error(
             result: None,
             error: Some(body),
             artifacts: error.body().artifacts.clone(),
-            commands_run: Vec::new(),
+            commands_run,
             duration_ms,
         };
         // NDJSON mode minifies every line, including error envelopes emitted

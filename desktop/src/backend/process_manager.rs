@@ -70,6 +70,15 @@ pub fn spawn_operation(
     let mut command_builder = runner.command(invocation);
     let mut child = command_builder.spawn()?;
     let pid = child.id();
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(bytes) = invocation.stdin.clone() {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(&bytes);
+                drop(stdin);
+            });
+        }
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (sender, receiver) = mpsc::channel();
@@ -186,7 +195,11 @@ fn read_stream<R: Read>(
                     if buffer.len() <= remaining {
                         captured.push_str(&buffer);
                     } else {
-                        captured.push_str(&buffer[..remaining]);
+                        let mut cut = remaining.min(buffer.len());
+                        while cut > 0 && !buffer.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        captured.push_str(&buffer[..cut]);
                         truncated = true;
                     }
                 } else {

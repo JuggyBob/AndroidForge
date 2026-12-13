@@ -196,6 +196,10 @@ impl Session {
                 format!("session '{id}' metadata could not be read: {error}"),
             )
         })?;
+        let mut session = session;
+        if session.emulator_pid.is_none() {
+            session.emulator_pid = emulator_pid_from_pidfile(paths, &session.id);
+        }
         if session.schema_version != SESSION_SCHEMA_VERSION {
             return Err(ForgeError::new(
                 ErrorCode::SessionExpired,
@@ -243,6 +247,28 @@ impl Session {
                 )
                 .session(disk.id.clone()));
             }
+            // Preserve emulator launch facts assigned in memory by the caller
+            // (start/restart/watch) before mark_ready reloads from disk;
+            // otherwise the pid/args/log paths would be silently dropped.
+            if self.emulator_pid.is_some() {
+                disk.emulator_pid = self.emulator_pid;
+            }
+            if !self.emulator_args.is_empty() {
+                disk.emulator_args = self.emulator_args.clone();
+            }
+            if self.emulator_log_path.is_some() {
+                disk.emulator_log_path = self.emulator_log_path.clone();
+            }
+            if self.emulator_stderr_log_path.is_some() {
+                disk.emulator_stderr_log_path = self.emulator_stderr_log_path.clone();
+            }
+            if disk.serial.is_none() && self.serial.is_some() {
+                disk.serial = self.serial.clone();
+            }
+            if disk.avd.is_none() && self.avd.is_some() {
+                disk.avd = self.avd.clone();
+            }
+            disk.snapshot_save = disk.snapshot_save || self.snapshot_save;
             disk.state = SessionState::Ready;
             disk.last_error = None;
             disk.touch(paths)?;
@@ -252,16 +278,47 @@ impl Session {
     }
 
     pub fn mark_failed(&mut self, paths: &ForgePaths, error: impl Into<String>) -> Result<()> {
-        self.state = SessionState::Failed;
-        self.last_error = Some(error.into());
-        self.operation = None;
-        self.touch(paths)?;
-        release_device_lock(paths, &self.id, self.serial.as_deref())
+        let id = self.id.clone();
+        let error = error.into();
+        let serial = self.serial.clone();
+        with_global_lock(paths, || {
+            let mut disk = Session::load(paths, &id)?;
+            if matches!(disk.state, SessionState::Released | SessionState::Abandoned) {
+                *self = disk;
+                return Ok(());
+            }
+            disk.state = SessionState::Failed;
+            disk.last_error = Some(error.clone());
+            disk.operation = None;
+            disk.touch(paths)?;
+            *self = disk;
+            Ok(())
+        })?;
+        release_device_lock(paths, &id, serial.as_deref())
     }
 
     pub fn mark_stopping(&mut self, paths: &ForgePaths) -> Result<()> {
-        self.state = SessionState::Stopping;
-        self.touch(paths)
+        let id = self.id.clone();
+        with_global_lock(paths, || {
+            let mut disk = Session::load(paths, &id)?;
+            if matches!(
+                disk.state,
+                SessionState::Released | SessionState::Failed | SessionState::Abandoned
+            ) {
+                return Err(ForgeError::new(
+                    ErrorCode::SessionExpired,
+                    format!(
+                        "session {} is {:?} and cannot be marked stopping",
+                        disk.id, disk.state
+                    ),
+                )
+                .session(disk.id.clone()));
+            }
+            disk.state = SessionState::Stopping;
+            disk.touch(paths)?;
+            *self = disk;
+            Ok(())
+        })
     }
 
     pub fn begin_operation(&mut self, paths: &ForgePaths, operation: &str) -> Result<()> {
@@ -321,8 +378,28 @@ impl Session {
         key: impl Into<String>,
         previous: Option<String>,
     ) -> Result<()> {
-        self.device_settings.entry(key.into()).or_insert(previous);
-        self.touch(paths)
+        let id = self.id.clone();
+        let key = key.into();
+        with_global_lock(paths, || {
+            let mut disk = Session::load(paths, &id)?;
+            if matches!(
+                disk.state,
+                SessionState::Released | SessionState::Failed | SessionState::Abandoned
+            ) {
+                return Err(ForgeError::new(
+                    ErrorCode::SessionExpired,
+                    format!(
+                        "session {} is {:?} and cannot record device settings",
+                        disk.id, disk.state
+                    ),
+                )
+                .session(disk.id.clone()));
+            }
+            disk.device_settings.entry(key).or_insert(previous);
+            disk.touch(paths)?;
+            *self = disk;
+            Ok(())
+        })
     }
 
     pub fn record_snapshot(
@@ -333,22 +410,60 @@ impl Session {
         success: bool,
         message: Option<String>,
     ) -> Result<()> {
-        self.snapshots.push(SnapshotRecord {
-            action: action.to_string(),
-            name: name.to_string(),
-            at: now_rfc3339(),
-            success,
-            message,
-        });
-        self.touch(paths)
+        let id = self.id.clone();
+        with_global_lock(paths, || {
+            let mut disk = Session::load(paths, &id)?;
+            if matches!(
+                disk.state,
+                SessionState::Released | SessionState::Failed | SessionState::Abandoned
+            ) {
+                return Err(ForgeError::new(
+                    ErrorCode::SessionExpired,
+                    format!(
+                        "session {} is {:?} and cannot record snapshots",
+                        disk.id, disk.state
+                    ),
+                )
+                .session(disk.id.clone()));
+            }
+            disk.snapshots.push(SnapshotRecord {
+                action: action.to_string(),
+                name: name.to_string(),
+                at: now_rfc3339(),
+                success,
+                message,
+            });
+            disk.touch(paths)?;
+            *self = disk;
+            Ok(())
+        })
     }
 
     pub fn add_note(&mut self, paths: &ForgePaths, note: impl Into<String>) -> Result<()> {
         let note = note.into();
-        if !self.notes.contains(&note) {
-            self.notes.push(note);
-        }
-        self.touch(paths)
+        let id = self.id.clone();
+        with_global_lock(paths, || {
+            let mut disk = Session::load(paths, &id)?;
+            if matches!(
+                disk.state,
+                SessionState::Released | SessionState::Failed | SessionState::Abandoned
+            ) {
+                return Err(ForgeError::new(
+                    ErrorCode::SessionExpired,
+                    format!(
+                        "session {} is {:?} and cannot record notes",
+                        disk.id, disk.state
+                    ),
+                )
+                .session(disk.id.clone()));
+            }
+            if !disk.notes.contains(&note) {
+                disk.notes.push(note.clone());
+            }
+            disk.touch(paths)?;
+            *self = disk;
+            Ok(())
+        })
     }
 
     pub fn release(&mut self, paths: &ForgePaths) -> Result<()> {
@@ -1455,6 +1570,19 @@ impl Session {
                 .with_suggestion("Supervision never steals another owner's session.")
                 .session(disk.id.clone()));
             }
+            if matches!(
+                disk.state,
+                SessionState::Released | SessionState::Failed | SessionState::Abandoned
+            ) {
+                return Err(ForgeError::new(
+                    ErrorCode::SessionExpired,
+                    format!(
+                        "session {} is {:?} and cannot be restarted",
+                        disk.id, disk.state
+                    ),
+                )
+                .session(disk.id.clone()));
+            }
             disk.restart_count = disk.restart_count.saturating_add(1);
             disk.last_restart_at = Some(now_rfc3339());
             let count = disk.restart_count;
@@ -1468,8 +1596,15 @@ impl Session {
     /// producing a running emulator, so failed attempts do not burn budget.
     pub fn refund_restart(&mut self, paths: &ForgePaths) -> Result<()> {
         let id = self.id.clone();
+        let expected = self.restart_count;
         with_global_lock(paths, || {
             let mut disk = Session::load(paths, &id)?;
+            // Only refund the exact charge this attempt recorded; a count
+            // changed by a concurrent watcher must never be undercharged.
+            if disk.restart_count != expected {
+                *self = disk;
+                return Ok(());
+            }
             disk.restart_count = disk.restart_count.saturating_sub(1);
             disk.touch(paths)?;
             *self = disk;

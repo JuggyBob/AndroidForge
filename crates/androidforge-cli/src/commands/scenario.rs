@@ -95,7 +95,13 @@ fn iteration_stream(result: &ScenarioRunResult) -> Vec<Value> {
             json!({
                 "event": "iteration",
                 "iteration": iteration.iteration,
-                "status": if iteration.passed { "passed" } else { "failed" },
+                "status": if result.dry_run {
+                    "planned"
+                } else if iteration.passed {
+                    "passed"
+                } else {
+                    "failed"
+                },
                 "duration_ms": iteration.duration_ms,
                 "steps": &iteration.steps,
             })

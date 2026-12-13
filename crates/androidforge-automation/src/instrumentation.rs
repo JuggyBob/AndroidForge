@@ -37,20 +37,20 @@ pub struct InstrumentationResult {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct InstrumentationCounts {
-    numtests: Option<u32>,
-    passed: u32,
-    failed: u32,
-    errors: u32,
-    skipped: u32,
-    failing_tests: Vec<String>,
-    last_test: Option<String>,
+pub(crate) struct InstrumentationCounts {
+    pub(crate) numtests: Option<u32>,
+    pub(crate) passed: u32,
+    pub(crate) failed: u32,
+    pub(crate) errors: u32,
+    pub(crate) skipped: u32,
+    pub(crate) failing_tests: Vec<String>,
+    pub(crate) last_test: Option<String>,
 }
 
 /// Parse the am instrument status stream into structured counts. Status codes:
 /// 1 = test started, 0 = passed, -1 = failed, -2 = error, -3 = skipped
 /// (assumption violation).
-fn parse_instrumentation_counts(text: &str) -> InstrumentationCounts {
+pub(crate) fn parse_instrumentation_counts(text: &str) -> InstrumentationCounts {
     let mut counts = InstrumentationCounts::default();
     let mut current_test: Option<String> = None;
     for raw_line in text.lines() {
@@ -92,7 +92,7 @@ fn parse_instrumentation_counts(text: &str) -> InstrumentationCounts {
 /// which every AndroidJUnitRunner version honours; separate class/method
 /// extras are ignored by some runner versions, silently running the whole
 /// class.
-fn instrumentation_extras_args(extras: &[(String, String)]) -> Vec<String> {
+pub(crate) fn instrumentation_extras_args(extras: &[(String, String)]) -> Vec<String> {
     // Last-wins dedupe for every key so duplicate class extras cannot emit conflicting filters (M19).
     let mut deduped: Vec<(String, String)> = Vec::new();
     for (key, value) in extras {
@@ -204,6 +204,7 @@ pub async fn run_instrumentation(
     let lower = text.to_ascii_lowercase();
     let failed = lower.contains("failures!!!")
         || lower.contains("process crashed")
+        || lower.contains("instrumentation_failed")
         || lower.contains("instrumentation failed");
     let counts = parse_instrumentation_counts(&text);
     let executed = counts.passed + counts.failed + counts.errors + counts.skipped;
@@ -215,7 +216,8 @@ pub async fn run_instrumentation(
         && !output.timed_out
         && !failed
         && counts.failed == 0
-        && counts.errors == 0;
+        && counts.errors == 0
+        && counts.passed > 0;
     let result = InstrumentationResult {
         success,
         package: package.to_string(),
@@ -231,7 +233,12 @@ pub async fn run_instrumentation(
         artifacts: artifacts.clone(),
         output_preview: Some(text.chars().take(12000).collect()),
         duration_ms: started.elapsed().as_millis() as u64,
-        warnings: if success {
+        warnings: if success && counts.skipped > 0 {
+            vec![format!(
+                "{} test(s) were skipped (assumption violations); {} passed",
+                counts.skipped, counts.passed
+            )]
+        } else if success {
             Vec::new()
         } else if output.timed_out {
             vec![format!(

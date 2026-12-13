@@ -930,7 +930,8 @@ async fn run_iteration(
     }
     IterationResult {
         iteration,
-        passed: !failed,
+        // A dry-run plan never executed: passed must not claim success.
+        passed: !failed && !options.dry_run,
         steps: records,
         duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
     }
@@ -941,26 +942,23 @@ async fn run_iteration(
 /// CLI without performing any device work.
 pub fn summarize(manifest: &ScenarioManifest, iterations: &[IterationResult]) -> ScenarioSummary {
     let total = iterations.len() as u32;
-    let all_planned = !iterations.is_empty()
-        && iterations
-            .iter()
-            .flat_map(|iteration| &iteration.steps)
-            .all(|step| step.status == "planned")
-        && iterations
-            .iter()
-            .any(|iteration| !iteration.steps.is_empty());
-    let passed = if all_planned {
-        0
-    } else {
-        iterations
-            .iter()
-            .filter(|iteration| iteration.passed)
-            .count() as u32
+    let is_planned = |iteration: &IterationResult| {
+        !iteration.steps.is_empty() && iteration.steps.iter().all(|step| step.status == "planned")
     };
-    let pass_rate = if total == 0 {
+    let planned_count = iterations.iter().filter(|i| is_planned(i)).count() as u32;
+    let passed = iterations
+        .iter()
+        .filter(|iteration| {
+            !is_planned(iteration)
+                && !iteration.steps.is_empty()
+                && iteration.steps.iter().all(|step| step.status == "success")
+        })
+        .count() as u32;
+    let executed = total.saturating_sub(planned_count);
+    let pass_rate = if executed == 0 {
         0.0
     } else {
-        f64::from(passed) / f64::from(total)
+        f64::from(passed) / f64::from(executed)
     };
     let durations: Vec<f64> = iterations
         .iter()
@@ -970,7 +968,7 @@ pub fn summarize(manifest: &ScenarioManifest, iterations: &[IterationResult]) ->
     ScenarioSummary {
         iterations: total,
         passed,
-        failed: total.saturating_sub(passed),
+        failed: executed.saturating_sub(passed),
         pass_rate,
         duration_mean_ms,
         duration_variance_ms2,
@@ -993,7 +991,7 @@ fn variance_stats(values: &[f64]) -> (f64, f64, f64) {
 }
 
 fn flake_summary(manifest: &ScenarioManifest, iterations: &[IterationResult]) -> FlakeSummary {
-    let min_runs = manifest.repeat.count.max(2) as usize;
+    let min_runs = (iterations.len() as u32).max(2) as usize;
     let reports: Vec<RunReport> = iterations
         .iter()
         .map(|iteration| iteration_report(manifest, iteration))
@@ -1032,6 +1030,7 @@ fn iteration_report(manifest: &ScenarioManifest, iteration: &IterationResult) ->
     report.steps = iteration
         .steps
         .iter()
+        .filter(|record| record.status != "planned")
         .map(|record| {
             let status = match record.status.as_str() {
                 "success" => StepStatus::Success,
@@ -1351,7 +1350,7 @@ text = "Welcome"
             })
             .collect::<Vec<_>>();
         let summary = summarize(&manifest, &iterations);
-        assert_eq!(summary.flake.min_runs, 3);
+        assert_eq!(summary.flake.min_runs, 4);
         assert_eq!(
             summary
                 .flake

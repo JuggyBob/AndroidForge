@@ -88,9 +88,21 @@ impl AppStateExpectation {
             Self::ProcessStopped => !states.process_exists,
             Self::ProcessAlive => states.process_alive,
             Self::TaskExists => states.task_exists,
-            Self::TaskAbsent => !states.task_exists,
+            // Negative expectations require positive detection evidence:
+            // best-effort unknowns (empty dumpsys, undeterminable focus)
+            // must never pass as "absent"/"background".
+            Self::TaskAbsent => {
+                !states.task_exists
+                    && !states
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("returned no data"))
+            }
             Self::Foreground => states.foreground,
-            Self::Background => !states.foreground,
+            Self::Background => {
+                !states.foreground
+                    && (states.foreground_app.is_some() || states.top_resumed_activity.is_some())
+            }
             Self::Resumed => states.resumed,
         }
     }
@@ -563,7 +575,7 @@ impl AppManager {
     ) -> Result<AppLaunch> {
         // Capture the old PIDs before stopping so an unchanged PID can be
         // detected after the launch. An empty set means a cold launch.
-        let old_pids = self.pids(serial, package).await;
+        let old_pids = self.pids(serial, package).await?;
         // The existing force-stop path waits a bounded time for old PIDs to
         // disappear and fails if they do not.
         self.force_stop(serial, package).await?;
@@ -571,7 +583,7 @@ impl AppManager {
         let started = Instant::now();
         let mut observed_pids = Vec::new();
         while started.elapsed() < FORCE_STOP_PID_TIMEOUT {
-            observed_pids = self.pids(serial, package).await;
+            observed_pids = self.pids(serial, package).await?;
             if let Some(pid) = new_pid_after(&old_pids, &observed_pids) {
                 launch.pid = Some(pid);
                 return Ok(launch);
@@ -903,7 +915,7 @@ impl AppManager {
             .await?;
         let started = Instant::now();
         while started.elapsed() < FORCE_STOP_PID_TIMEOUT {
-            if self.pids(serial, package).await.is_empty() {
+            if self.pids(serial, package).await?.is_empty() {
                 return Ok(());
             }
             tokio::time::sleep(PID_POLL_INTERVAL).await;
@@ -947,7 +959,7 @@ impl AppManager {
 
     pub async fn status(&self, serial: &str, package: &str) -> Result<AppStates> {
         let installed = installed_package(&self.adb, serial, package).await?;
-        let pids = self.pids(serial, package).await;
+        let pids = self.pids(serial, package).await?;
         let process = self.process_state(serial, &pids).await;
         let activity_text = self
             .adb
@@ -1153,24 +1165,21 @@ impl AppManager {
         Ok(packages)
     }
 
-    async fn pids(&self, serial: &str, package: &str) -> Vec<u32> {
+    async fn pids(&self, serial: &str, package: &str) -> Result<Vec<u32>> {
         let output = self
             .adb
-            .shell_args(
+            .shell_args_unchecked(
                 serial,
                 &["pidof".to_string(), package.to_string()],
                 Some(Duration::from_secs(10)),
                 None,
             )
-            .await;
-        match output {
-            Ok(output) => output
-                .stdout_text()
-                .split_whitespace()
-                .filter_map(|value| value.parse::<u32>().ok())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+            .await?;
+        Ok(output
+            .stdout_text()
+            .split_whitespace()
+            .filter_map(|value| value.parse::<u32>().ok())
+            .collect())
     }
 
     async fn process_state(&self, serial: &str, pids: &[u32]) -> ProcessState {

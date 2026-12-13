@@ -83,10 +83,24 @@ pub fn kill_tree_verified(pid: u32, expected: &[&str]) -> bool {
         return false;
     };
     let lower = image.to_ascii_lowercase();
-    if !expected
-        .iter()
-        .any(|e| lower.contains(&e.to_ascii_lowercase()))
-    {
+    let image_stem = lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&lower)
+        .strip_suffix(".exe")
+        .unwrap_or(&lower);
+    let matches = expected.iter().any(|e| {
+        let normalized = e
+            .to_ascii_lowercase()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(e)
+            .strip_suffix(".exe")
+            .unwrap_or(e)
+            .to_string();
+        image_stem == normalized || lower == normalized
+    });
+    if !matches {
         return false;
     }
     kill_tree(pid);

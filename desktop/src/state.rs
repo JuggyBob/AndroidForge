@@ -802,6 +802,7 @@ pub struct MultiDeviceState {
     pub image_cache: HashMap<String, egui::TextureHandle>,
     pub image_errors: HashMap<String, String>,
     pub image_order: Vec<String>,
+    pub thumbnail_run_dir: Option<String>,
 }
 
 impl MultiDeviceState {
@@ -1039,7 +1040,14 @@ pub enum AppEvent {
     },
     Update(std::result::Result<UpdateCheck, String>),
     Reconcile(std::result::Result<ReconcileResult, String>),
-    Comparison(std::result::Result<RunComparison, String>),
+    Comparison {
+        current: String,
+        baseline: Option<String>,
+        result: std::result::Result<RunComparison, String>,
+    },
+    /// A background job panicked before producing its event; handlers clear
+    /// in-flight/loading state instead of wedging forever.
+    JobPanicked,
     Flaky(std::result::Result<FlakyReport, String>),
     Context(std::result::Result<serde_json::Value, String>),
     Health(std::result::Result<serde_json::Value, String>),

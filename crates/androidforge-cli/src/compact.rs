@@ -240,9 +240,7 @@ fn shrink_value(value: &mut Value, brief: bool, max_text: usize) {
                 }
             }
             for key in truncated_keys {
-                object
-                    .entry(format!("{key}_truncated"))
-                    .or_insert_with(|| json!(true));
+                object.insert(format!("{key}_truncated"), json!(true));
             }
         }
         _ => {}
@@ -1166,7 +1164,10 @@ fn compact_install(value: &mut Value, plan: OutputPlan) {
             splits.clear();
         } else {
             for split in splits {
-                retain_keys(split, &["name", "sha256", "size_bytes"]);
+                retain_keys(
+                    split,
+                    &["name", "sha256", "size_bytes", "path", "remote_path"],
+                );
             }
         }
     }
@@ -1273,7 +1274,12 @@ fn compact_apk_diff(value: &mut Value, plan: OutputPlan) {
             } else {
                 for split in splits {
                     if let Some(split) = split.as_object_mut() {
-                        split.retain(|key, _| matches!(key.as_str(), "name" | "sha256"));
+                        split.retain(|key, _| {
+                            matches!(
+                                key.as_str(),
+                                "name" | "sha256" | "size_bytes" | "path" | "remote_path"
+                            )
+                        });
                     }
                 }
             }
@@ -1306,7 +1312,10 @@ fn compact_apk(value: &mut Value, plan: OutputPlan) {
             artifact.remove("splits");
         } else if let Some(splits) = artifact.get_mut("splits").and_then(Value::as_array_mut) {
             for split in splits {
-                retain_keys(split, &["name", "sha256", "size_bytes"]);
+                retain_keys(
+                    split,
+                    &["name", "sha256", "size_bytes", "path", "remote_path"],
+                );
             }
         }
         if let Some(warnings) = artifact.get_mut("warnings").and_then(Value::as_array_mut) {
@@ -1352,7 +1361,10 @@ fn compact_apk_resolve(value: &mut Value, plan: OutputPlan) {
             selected.remove("splits");
         } else if let Some(splits) = selected.get_mut("splits").and_then(Value::as_array_mut) {
             for split in splits {
-                retain_keys(split, &["name", "sha256", "size_bytes"]);
+                retain_keys(
+                    split,
+                    &["name", "sha256", "size_bytes", "path", "remote_path"],
+                );
             }
         }
     }
@@ -1418,10 +1430,7 @@ fn generic_compact_value(value: &mut Value, brief: bool, max_text: usize, limit:
                     for item in items.iter_mut() {
                         generic_compact_value(item, brief, max_text, limit);
                     }
-                    if total > items.len()
-                        && !object.contains_key(&format!("{key}_total"))
-                        && !object.contains_key(&format!("{key}_truncated"))
-                    {
+                    if total > items.len() {
                         object.insert(format!("{key}_truncated"), json!(true));
                     }
                 }
@@ -1466,9 +1475,7 @@ fn generic_compact_value(value: &mut Value, brief: bool, max_text: usize, limit:
                 }
             }
             for key in truncated_keys {
-                object
-                    .entry(format!("{key}_truncated"))
-                    .or_insert_with(|| json!(true));
+                object.insert(format!("{key}_truncated"), json!(true));
             }
         }
         Value::Array(items) => {
@@ -1988,7 +1995,7 @@ mod tests {
         assert_eq!(value["installed"]["package"], "com.example");
         assert_eq!(value["installed"]["split_count"], 1);
         assert_eq!(value["installed"]["splits"][0]["name"], "split.apk");
-        assert!(value["installed"]["splits"][0].get("remote_path").is_none());
+        assert!(value["installed"]["splits"][0].get("remote_path").is_some());
         assert_eq!(value["fields"][1]["status"], "different");
     }
 
@@ -2022,7 +2029,7 @@ mod tests {
         assert_eq!(value["next_actions"].as_array().unwrap().len(), 1);
     }
     #[test]
-    fn compact_install_keeps_identity_and_drops_split_paths() {
+    fn compact_install_keeps_identity_and_split_paths() {
         let mut value = json!({
             "skipped": false,
             "split_count": 1,
@@ -2040,7 +2047,7 @@ mod tests {
         assert_eq!(value["apk"]["signature"]["cert_sha256"], "ABCD");
         assert!(value["apk"].get("min_sdk").is_none());
         assert!(value["installed"].get("data_dir").is_none());
-        assert!(value["splits"][0].get("path").is_none());
+        assert!(value["splits"][0].get("path").is_some());
         assert_eq!(value["warnings"].as_array().unwrap().len(), 2);
     }
 }

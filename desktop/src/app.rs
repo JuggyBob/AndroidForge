@@ -409,7 +409,10 @@ impl App {
         let sender = self.event_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let event = job();
+            let event = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                Ok(event) => event,
+                Err(_) => AppEvent::JobPanicked,
+            };
             let _ = sender.send(event);
             ctx.request_repaint();
         });

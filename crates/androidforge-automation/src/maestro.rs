@@ -200,16 +200,19 @@ pub async fn run_maestro(
         )?;
         Ok(result)
     } else {
+        // Return the structured failure (exit code, warnings, duration)
+        // instead of Err so conformance exit_code expectations can pass.
+        // Callers that need an error convert explicitly (CLI does).
         let error = ForgeError::new(
             ErrorCode::CommandFailed,
             format!("Maestro flow failed with exit code {:?}", exit_code),
         )
         .with_context_string("output", text.chars().take(6000).collect::<String>())
-        .with_artifacts(artifacts)
+        .with_artifacts(artifacts.clone())
         .with_suggestion("Inspect the preserved Maestro output and screenshots.")
         .with_suggestion("Maestro Cloud, accounts and API keys are never used.");
-        run.finish_step_failure(step, &error, result.artifacts.clone())?;
-        Err(error)
+        run.finish_step_failure(step, &error, artifacts)?;
+        Ok(result)
     }
 }
 

@@ -89,11 +89,13 @@ async fn start(ctx: &CliContext, args: &JobStartArgs) -> Result<CommandSuccess> 
     let mut cwd = args.cwd.clone();
     let mut timeout_seconds: Option<u64> = None;
     if let Some(timeout) = &args.timeout {
-        timeout_seconds = Some(
-            parse_duration(timeout)
-                .map_err(ForgeError::invalid_argument)?
-                .as_secs(),
-        );
+        let parsed = parse_duration(timeout).map_err(ForgeError::invalid_argument)?;
+        if parsed.is_zero() || parsed.as_secs() == 0 {
+            return Err(ForgeError::invalid_argument(
+                "--timeout must be at least 1s (sub-second timeouts truncate to no timeout)",
+            ));
+        }
+        timeout_seconds = Some(parsed.as_secs());
     }
 
     // Build jobs delegate argv resolution to the existing build engine.
@@ -219,6 +221,23 @@ async fn start(ctx: &CliContext, args: &JobStartArgs) -> Result<CommandSuccess> 
         worker_args.push("--serial".to_string());
         worker_args.push(serial_arg.clone());
     }
+    if let Some(run_arg) = &ctx.run_arg {
+        worker_args.push("--run".to_string());
+        worker_args.push(run_arg.clone());
+    }
+    if let Ok(Some(server)) = ctx.toolchain.remote_adb_server() {
+        worker_args.push("--adb-host".to_string());
+        worker_args.push(server.host().to_string());
+        worker_args.push("--adb-port".to_string());
+        worker_args.push(server.port().to_string());
+    }
+    if ctx.no_failure_capture {
+        worker_args.push("--no-failure-capture".to_string());
+    }
+    if let Some(profile) = &ctx.failure_profile {
+        worker_args.push("--failure-profile".to_string());
+        worker_args.push(profile.clone());
+    }
     worker_args.push("job".to_string());
     worker_args.push("__run".to_string());
     worker_args.push(job.id.clone());
@@ -262,15 +281,24 @@ async fn start(ctx: &CliContext, args: &JobStartArgs) -> Result<CommandSuccess> 
 }
 
 async fn resolve_job_serial(ctx: &CliContext, session_id: Option<&str>) -> Result<Option<String>> {
-    if let Some(serial) = &ctx.serial_arg {
-        return Ok(Some(serial.clone()));
-    }
+    // Mirror foreground resolution: the session serial wins and a
+    // conflicting --serial is an error, never a silent substitution.
     if let Some(session_id) = session_id
         && let Ok(session) = Session::load(&ctx.paths, session_id)
+        && let Some(serial) = session.serial.clone()
     {
-        return Ok(session.serial.clone());
+        if let Some(wanted) = &ctx.serial_arg
+            && wanted != &serial
+        {
+            return Err(ForgeError::new(
+                ErrorCode::InvalidArgument,
+                format!("--serial {wanted} does not match session {session_id} device {serial}"),
+            )
+            .session(session_id.to_string()));
+        }
+        return Ok(Some(serial));
     }
-    Ok(None)
+    Ok(ctx.serial_arg.clone())
 }
 
 /// Physical-device gate for device-mutating job kinds. Host-side kinds
@@ -285,9 +313,7 @@ async fn ensure_job_device_gate(
     let Some(serial) = serial else {
         return Ok(());
     };
-    if let Some(session_id) = session_id {
-        check_serial_ownership(&ctx.paths, serial, Some(session_id))?;
-    }
+    check_serial_ownership(&ctx.paths, serial, session_id)?;
     if !matches!(kind, JobKind::Test | JobKind::Recording) {
         return Ok(());
     }
@@ -387,9 +413,26 @@ fn read_tail(
     let Some(path) = path else {
         return String::new();
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let lines = lines.clamp(1, 10_000);
+    // Bounded read: seek from the end instead of loading a whole planted
+    // file into memory regardless of the requested tail size.
+    let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(len) = file.metadata().map(|metadata| metadata.len()) else {
+        return String::new();
+    };
+    let window = (MAX_LOG_TAIL_CHARS as u64).saturating_mul(4).max(64 * 1024);
+    let start = len.saturating_sub(window);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file.take(window).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let tail = tail_lines(&text, lines);
     let tail = redactor.redact(&tail);
     tail.chars().take(MAX_LOG_TAIL_CHARS).collect()
@@ -398,15 +441,23 @@ fn read_tail(
 fn logs(ctx: &CliContext, args: &JobLogsArgs) -> Result<CommandSuccess> {
     let job = load_reconciled(ctx, &args.job_id)?;
     let redactor = ctx.redactor();
+    // Derive log paths from the job dir; never follow record-controlled
+    // paths to arbitrary host files.
+    let derived_stdout = job_dir(&ctx.paths, &job.id)
+        .ok()
+        .map(|dir| dir.join("stdout.log").to_string_lossy().into_owned());
+    let derived_stderr = job_dir(&ctx.paths, &job.id)
+        .ok()
+        .map(|dir| dir.join("stderr.log").to_string_lossy().into_owned());
     let stdout_tail = if args.source == "stderr" {
         String::new()
     } else {
-        read_tail(job.stdout_log_path.as_ref(), args.tail, &redactor)
+        read_tail(derived_stdout.as_ref(), args.tail, &redactor)
     };
     let stderr_tail = if args.source == "stdout" {
         String::new()
     } else {
-        read_tail(job.stderr_log_path.as_ref(), args.tail, &redactor)
+        read_tail(derived_stderr.as_ref(), args.tail, &redactor)
     };
     let mut human = String::new();
     if args.source != "stderr" {
@@ -428,8 +479,8 @@ fn logs(ctx: &CliContext, args: &JobLogsArgs) -> Result<CommandSuccess> {
         json!({
             "job_id": job.id,
             "status": job.status,
-            "stdout_log_path": job.stdout_log_path,
-            "stderr_log_path": job.stderr_log_path,
+            "stdout_log_path": derived_stdout,
+            "stderr_log_path": derived_stderr,
             "stdout_tail": stdout_tail,
             "stderr_tail": stderr_tail,
         }),
@@ -493,9 +544,38 @@ async fn run_worker(
     job_id: &str,
     argv_override: &[String],
 ) -> Result<CommandSuccess> {
+    // Only the spawned worker may execute a job: the gate at start time is
+    // not a substitute for authenticating this invocation.
+    match std::env::var("ANDROIDFORGE_JOB_ID") {
+        Ok(owner) if owner == job_id => {}
+        _ => {
+            return Err(ForgeError::new(
+                ErrorCode::InvalidArgument,
+                format!("job worker for {job_id} requires ANDROIDFORGE_JOB_ID matching the job id"),
+            ));
+        }
+    }
     let mut job = load_job(&ctx.paths, job_id)?;
+    if job.is_terminal() {
+        return Err(ForgeError::invalid_argument(format!(
+            "job '{job_id}' is already {} and cannot be run again",
+            job.status.as_str()
+        )));
+    }
     let argv: Vec<String> = if argv_override.is_empty() {
-        job.argv.clone()
+        // Never execute the persisted (redacted) argv from disk.
+        job.finish(
+            &ctx.paths,
+            JobStatus::Failed,
+            None,
+            Some((
+                ErrorCode::InvalidArgument,
+                "job worker requires the gated argv after --".to_string(),
+            )),
+        )?;
+        return Err(ForgeError::invalid_argument(
+            "job worker requires the gated argv after --",
+        ));
     } else {
         argv_override.to_vec()
     };
@@ -525,6 +605,30 @@ async fn run_worker(
     }
     job.mark_running(&ctx.paths, Some(std::process::id()))?;
 
+    // Re-gate against the recorded session/serial at execution time: the
+    // start-time gate does not bind whatever argv resolves later.
+    if let Some(serial) = job.device_serial.clone() {
+        check_serial_ownership(&ctx.paths, &serial, job.session_id.as_deref())?;
+        if matches!(job.kind, JobKind::Test | JobKind::Recording)
+            && !serial.starts_with("emulator-")
+        {
+            let adb = ctx.adb()?;
+            let device = adb.inspect(&serial).await.map_err(|error| {
+                ForgeError::new(
+                    ErrorCode::DeviceNotFound,
+                    format!("cannot inspect recorded target device {serial} at job execution; refusing to run"),
+                )
+                .with_cause(error)
+                .device(serial.clone())
+            })?;
+            let operation = match job.kind {
+                JobKind::Test => "running a test job on a physical device",
+                _ => "recording on a physical device",
+            };
+            ctx.ensure_risk_allowed(&device, Risk::Data, operation)?;
+        }
+    }
+
     // Heartbeat thread: reload-save under the state lock so it never clobbers
     // a concurrent cancel request with a stale in-memory copy.
     let stop = Arc::new(AtomicBool::new(false));
@@ -553,6 +657,12 @@ async fn run_worker(
     );
     let mut spec = CommandSpec::new(argv[0].clone()).args(argv[1..].iter().cloned());
     spec = spec.timeout(timeout);
+    if let Some(session_id) = &job.session_id {
+        spec = spec.env("ANDROIDFORGE_SESSION", session_id.clone());
+    }
+    if let Some(serial) = &job.device_serial {
+        spec = spec.env("ANDROIDFORGE_SERIAL", serial.clone());
+    }
     if let Some(cwd) = &job.cwd {
         spec = spec.cwd(PathBuf::from(cwd));
     }
@@ -577,9 +687,9 @@ async fn run_worker(
         ),
     };
     let redactor = ctx.redactor();
-    if let Some(path) = &job.stdout_log_path {
+    if let Ok(dir) = job_dir(&ctx.paths, &job.id) {
         let _ = write_atomic(
-            PathBuf::from(path).as_path(),
+            dir.join("stdout.log").as_path(),
             redactor.redact(&stdout).as_bytes(),
         );
     }
@@ -587,9 +697,9 @@ async fn run_worker(
         Some(message) if stderr.is_empty() => message.clone(),
         _ => stderr,
     };
-    if let Some(path) = &job.stderr_log_path {
+    if let Ok(dir) = job_dir(&ctx.paths, &job.id) {
         let _ = write_atomic(
-            PathBuf::from(path).as_path(),
+            dir.join("stderr.log").as_path(),
             redactor.redact(&stderr_text).as_bytes(),
         );
     }
@@ -676,6 +786,11 @@ pub async fn session_watch(
     }
     let timeout = parse_duration(args.timeout.as_deref().unwrap_or("120s"))
         .map_err(ForgeError::invalid_argument)?;
+    if timeout.is_zero() {
+        return Err(ForgeError::invalid_argument(
+            "--timeout must be greater than 0s",
+        ));
+    }
     let policy = if args.auto_restart {
         RecoveryPolicy::restart_if_dead(args.max_restarts.unwrap_or(3))
     } else {
@@ -685,7 +800,8 @@ pub async fn session_watch(
         }
     };
     let caller_owner = default_owner();
-    let deadline = Instant::now() + timeout;
+    let watch_started = Instant::now();
+    let deadline = watch_started + timeout;
 
     let mut ticks: Vec<Value> = Vec::new();
     let mut stream: Vec<Value> = Vec::new();
@@ -699,13 +815,22 @@ pub async fn session_watch(
     loop {
         let current = Session::load(&ctx.paths, &session_id)?;
         let observation = watch_observation(ctx, &current).await;
-        let (snapshot, decision) = evaluate_watch_tick(
+        let (mut snapshot, decision) = evaluate_watch_tick(
             &current,
             &observation,
             &policy,
             Some(&caller_owner),
             args.force,
         );
+        // Streamed/stored ticks must carry redacted tails, matching human output.
+        if let Some(tail) = &snapshot.emulator_log_tail {
+            let redacted = ctx.redactor().redact(tail);
+            snapshot.emulator_log_tail = Some(redacted);
+        }
+        if let Some(tail) = &snapshot.emulator_stderr_tail {
+            let redacted = ctx.redactor().redact(tail);
+            snapshot.emulator_stderr_tail = Some(redacted);
+        }
         let snapshot_value = serde_json::to_value(&snapshot)?;
         let decision_value = serde_json::to_value(&decision)?;
         let tick_line = format!(
@@ -766,6 +891,9 @@ pub async fn session_watch(
         if terminal {
             break;
         }
+        if Instant::now() >= deadline {
+            break;
+        }
         if !snapshot.alive && decision.action == androidforge_core::session::RecoveryAction::Restart
         {
             if ctx.dry_run {
@@ -802,12 +930,21 @@ pub async fn session_watch(
 
     let restart_count = Session::load(&ctx.paths, &session_id)
         .map(|session| session.restart_count)
-        .unwrap_or(0);
+        .unwrap_or_else(|_| {
+            ticks
+                .last()
+                .and_then(|tick| tick.get("restart_count"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32
+        });
     let result = json!({
         "session_id": session_id,
         "watch": true,
         "interval_seconds": interval.as_secs(),
+        "interval_ms": interval.as_millis(),
         "timeout_seconds": timeout.as_secs(),
+        "timeout_ms": timeout.as_millis(),
+        "elapsed_ms": watch_started.elapsed().as_millis(),
         "auto_restart": args.auto_restart,
         "max_restarts": policy.max_restarts,
         "restart_count": restart_count,
@@ -819,7 +956,7 @@ pub async fn session_watch(
     });
     human.push_str(&format!(
         "watch finished for session {session_id} after {}s with restart_count={restart_count}\n",
-        timeout.as_secs()
+        watch_started.elapsed().as_secs()
     ));
     Ok(success("session.status.watch", result, human)
         .with_stream(stream)
@@ -896,8 +1033,35 @@ async fn restart_dead_session(
             "watch auto-restart only supports AndroidForge-launched emulator sessions",
         ));
     }
-    let session_owned = androidforge_core::session::Session::load(&ctx.paths, &session.id)
-        .unwrap_or_else(|_| session.clone());
+    let session_owned = androidforge_core::session::Session::load(&ctx.paths, &session.id)?;
+    if matches!(
+        session_owned.state,
+        androidforge_core::session::SessionState::Released
+            | androidforge_core::session::SessionState::Failed
+            | androidforge_core::session::SessionState::Abandoned
+    ) {
+        return Err(ForgeError::new(
+            ErrorCode::SessionExpired,
+            format!(
+                "session {} is {:?} and cannot be auto-restarted",
+                session_owned.id, session_owned.state
+            ),
+        )
+        .session(session_owned.id.clone()));
+    }
+    if session_owned
+        .emulator_pid
+        .is_some_and(androidforge_process::process_exists)
+    {
+        return Err(ForgeError::new(
+            ErrorCode::DeviceBusy,
+            format!(
+                "emulator process for session {} is alive; refusing to restart a live emulator",
+                session_owned.id
+            ),
+        )
+        .session(session_owned.id.clone()));
+    }
     let session = &session_owned;
     let avd = session.avd.clone().ok_or_else(|| {
         ForgeError::new(ErrorCode::SessionExpired, "session has no AVD name")
@@ -923,6 +1087,8 @@ async fn restart_dead_session(
         }
     }
     let log_dir = ctx.paths.sessions_dir().join(&session.id).join("logs");
+    // No refund on start failure: the persistent charge is what bounds a
+    // crash-looping AVD across watch invocations.
     let started = manager
         .start(
             &avd,
@@ -935,15 +1101,15 @@ async fn restart_dead_session(
             &[],
             &log_dir,
         )
-        .await
-        .inspect_err(|_error| {
-            let _ = counted.refund_restart(&ctx.paths);
-        })?;
+        .await?;
     counted.emulator_pid = Some(started.pid);
     counted.emulator_args = started.args.clone();
     counted.emulator_log_path = Some(started.log_path.clone());
     counted.emulator_stderr_log_path = Some(started.stderr_log_path.clone());
-    counted.mark_ready(&ctx.paths)?;
+    if let Err(error) = counted.mark_ready(&ctx.paths) {
+        let _ = manager.stop(&started.serial, Some(started.pid)).await;
+        return Err(error);
+    }
     Ok(format!(
         "restarted session {} (attempt {}, new pid {}, serial {})",
         session.id, count, started.pid, started.serial

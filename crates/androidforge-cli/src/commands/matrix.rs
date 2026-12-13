@@ -759,6 +759,10 @@ async fn parallel_matrix(
         .iter()
         .filter(|target| target.status == "skipped")
         .count();
+    // Workers that vanished (join error/panic) are missing targets and must
+    // never let the aggregate report "passed" with fewer results than planned.
+    let missing_targets = plan.len().saturating_sub(target_results.len());
+    let failed = failed + missing_targets;
     let aggregate_status = if failed == 0 && skipped == 0 {
         "passed"
     } else if passed > 0 {
@@ -883,6 +887,7 @@ fn matrix_child_argv(
     if let Some(fixture) = &args.fixture {
         argv.extend(["--fixture".to_string(), fixture.clone()]);
     }
+    push_forwarded_globals(&mut argv, ctx);
     argv
 }
 
@@ -1092,9 +1097,67 @@ async fn build_plan(
         }
         plan.push(entry);
     }
+    // Alias guard: an --avd target and an explicit emulator serial target
+    // can resolve to the same running emulator. When both kinds are present,
+    // resolve each serial target's AVD and reject duplicates.
+    let avd_targets: Vec<String> = targets
+        .iter()
+        .filter_map(|target| match target {
+            MatrixTargetSpec::Avd { name } => Some(name.clone()),
+            MatrixTargetSpec::Serial { .. } => None,
+        })
+        .collect();
+    if !avd_targets.is_empty()
+        && let Ok(manager) = ctx.emulator_manager()
+    {
+        for target in targets {
+            if let MatrixTargetSpec::Serial { serial } = target
+                && serial.starts_with("emulator-")
+                && let Ok(status) = manager.status(serial, None).await
+                && let Some(running_avd) = status.avd.as_deref()
+                && avd_targets.iter().any(|name| name == running_avd)
+            {
+                return Err(ForgeError::new(
+                    ErrorCode::MatrixTargetInvalid,
+                    format!(
+                        "matrix targets alias the same emulator: AVD '{running_avd}' is already running as {serial}; pass only one of them"
+                    ),
+                ));
+            }
+        }
+    }
     Ok(plan)
 }
 
+fn push_forwarded_globals(argv: &mut Vec<String>, ctx: &CliContext) {
+    if ctx.yes {
+        argv.push("--yes".to_string());
+    }
+    if ctx.allow_physical_mutation {
+        argv.push("--allow-physical-mutation".to_string());
+    }
+    if ctx.scoped_physical.app_control {
+        argv.push("--allow-physical-app-control".to_string());
+    }
+    if ctx.scoped_physical.data {
+        argv.push("--allow-physical-data".to_string());
+    }
+    if ctx.scoped_physical.network {
+        argv.push("--allow-physical-network".to_string());
+    }
+    if ctx.scoped_physical.install {
+        argv.push("--allow-physical-install".to_string());
+    }
+    if ctx.scoped_physical.input {
+        argv.push("--allow-physical-input".to_string());
+    }
+    if let Ok(Some(server)) = ctx.toolchain.remote_adb_server() {
+        argv.push("--adb-host".to_string());
+        argv.push(server.host().to_string());
+        argv.push("--adb-port".to_string());
+        argv.push(server.port().to_string());
+    }
+}
 fn child_argv(
     ctx: &CliContext,
     args: &AgentMatrixArgs,
@@ -1127,6 +1190,7 @@ fn child_argv(
         argv.extend(["--fixture".to_string(), fixture.clone()]);
     }
     argv.extend(["--owner".to_string(), owner.to_string()]);
+    push_forwarded_globals(&mut argv, ctx);
     argv
 }
 

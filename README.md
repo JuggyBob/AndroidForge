@@ -479,8 +479,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model.
 
 **`v1.2.0` released.** The M1-M7 items under [Version 1.2](#version-12) are released with the
 full-workspace gate green (fmt, strict Clippy, 858 tests; delegated
-`opencode/muse-ember-1.1-free#max` verification campaigns). Measured surface: 230 catalog
-commands, 232 MCP tools, 41/41 schemas. See the [v1.2.0 release notes](docs/release-notes/v1.2.0.md).
+`opencode/muse-ember-1.1-free#max` verification campaigns). Measured surface on current main: 248 catalog
+commands, 249 MCP tools, 41/41 schemas. See the [v1.2.0 release notes](docs/release-notes/v1.2.0.md).
 
 **`v1.1.1` - correctness and safety fix pass, release gate complete for the supported scope.**
 The full-workspace gate passed again for 1.1.1: fmt clean, strict workspace clippy clean,

@@ -43,7 +43,11 @@ impl NodeExpectation {
             class: node.class.clone(),
             package: node.package.clone(),
             resource_id: node.resource_id.clone(),
-            text: node.text.clone(),
+            text: if node.password {
+                node.text.as_ref().map(|_| "[password]".to_string())
+            } else {
+                node.text.clone()
+            },
             content_desc: node.content_desc.clone(),
             bounds: node.bounds,
             clickable: node.clickable,
@@ -190,7 +194,8 @@ impl NodeExpectation {
         node.class == self.class
             && node.package == self.package
             && node.resource_id == self.resource_id
-            && (self.password || node.text == self.text)
+            && node.password == self.password
+            && ((self.password && node.password) || node.text == self.text)
             && node.content_desc == self.content_desc
             && node.editable_like() == self.editable
     }

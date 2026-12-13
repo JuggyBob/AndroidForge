@@ -122,6 +122,12 @@ fn decode_loaded_run_thumbnail(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let run_dir = detail.detail.path.path.clone();
+    if app.multi_device.thumbnail_run_dir.as_deref() != Some(run_dir.as_str()) {
+        app.multi_device.image_cache.clear();
+        app.multi_device.image_errors.clear();
+        app.multi_device.image_order.clear();
+        app.multi_device.thumbnail_run_dir = Some(run_dir.clone());
+    }
     let shot = detail
         .detail
         .report
@@ -151,17 +157,11 @@ fn cell_texture(app: &App, cell: &DeviceWallCell) -> Option<egui::TextureHandle>
             }
         }
     }
-    if let Some(path) = &cell.latest_screenshot_path {
-        if let Some(texture) = app.multi_device.image_cache.get(path) {
-            return Some(texture.clone());
-        }
-        let suffix = format!("|{path}");
-        return app
-            .multi_device
-            .image_cache
-            .iter()
-            .find(|(key, _)| key.ends_with(&suffix))
-            .map(|(_, texture)| texture.clone());
+    if let (Some(path), Some(dir)) = (&cell.latest_screenshot_path, &cell.screenshot_run_dir) {
+        // Exact run-scoped key only: a suffix match can pick another run's
+        // frame when relative screenshot paths collide across runs.
+        let key = crate::views::timeline::image_cache_key(std::path::Path::new(dir), path);
+        return app.multi_device.image_cache.get(&key).cloned();
     }
     None
 }
@@ -180,6 +180,7 @@ fn build_cells(app: &App) -> Vec<DeviceWallCell> {
                 .rev()
                 .find(|a| evidence::classify_artifact(a) == ArtifactClass::Screenshot)
                 .map(|a| a.path.clone()),
+            d.detail.path.path.clone(),
         )
     });
     app.devices
@@ -196,7 +197,7 @@ fn build_cells(app: &App) -> Vec<DeviceWallCell> {
                 .map(|s| s.id.clone());
             let (foreground_app, foreground_source) =
                 foreground_for(app, device, session_id.as_deref());
-            let matches_loaded = loaded.as_ref().is_some_and(|(serial, _, _, _, _)| {
+            let matches_loaded = loaded.as_ref().is_some_and(|(serial, _, _, _, _, _)| {
                 serial.as_deref() == Some(device.serial.as_str())
             });
             DeviceWallCell {
@@ -216,17 +217,26 @@ fn build_cells(app: &App) -> Vec<DeviceWallCell> {
                 foreground_app,
                 foreground_source,
                 latest_screenshot_path: if matches_loaded {
-                    loaded.as_ref().and_then(|(_, _, _, _, shot)| shot.clone())
+                    loaded
+                        .as_ref()
+                        .and_then(|(_, _, _, _, shot, _)| shot.clone())
+                } else {
+                    None
+                },
+                screenshot_run_dir: if matches_loaded {
+                    loaded.as_ref().map(|(_, _, _, _, _, dir)| dir.clone())
                 } else {
                     None
                 },
                 latest_run_id: if matches_loaded {
-                    loaded.as_ref().map(|(_, id, _, _, _)| id.clone())
+                    loaded.as_ref().map(|(_, id, _, _, _, _)| id.clone())
                 } else {
                     None
                 },
                 latest_run_status: if matches_loaded {
-                    loaded.as_ref().map(|(_, _, status, _, _)| status.clone())
+                    loaded
+                        .as_ref()
+                        .map(|(_, _, status, _, _, _)| status.clone())
                 } else {
                     None
                 },
@@ -606,7 +616,7 @@ fn comparison_panel(app: &mut App, ui: &mut egui::Ui) {
 
     if let Some(cmp) = &comparison {
         let matches_pick = cmp.current_run_id == run_a.clone().unwrap_or_default()
-            || cmp.baseline_run_id == run_b.clone().unwrap_or_default();
+            && (run_b.is_none() || cmp.baseline_run_id == run_b.clone().unwrap_or_default());
         if !matches_pick {
             muted(
                 ui,

@@ -831,14 +831,28 @@ fn build_export_plan(
     for (rel, source_path) in &walked {
         let kind_hint = refs.get(rel).cloned();
         let mut category = classify_export_file(rel, kind_hint.as_deref());
+        // Magic-byte promotion is restricted to screenshot-plausible
+        // extensions/kinds and requires a full PNG signature for PNGs: a
+        // random binary/text payload starting with image magic must never
+        // be reclassified into the verbatim-copy path.
+        let ext_plausible = rel.rsplit('.').next().is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            )
+        });
+        let kind_plausible = kind_hint
+            .as_deref()
+            .is_some_and(|kind| kind.to_ascii_lowercase().contains("screenshot"));
         if matches!(category, "text" | "core" | "binary")
+            && (ext_plausible || kind_plausible)
             && let Ok(mut header_file) = std::fs::File::open(source_path)
         {
             use std::io::Read as _;
             let mut head = [0u8; 12];
             if let Ok(read) = header_file.read(&mut head) {
                 let _ = read;
-                let is_png = head.starts_with(&[0x89, b'P', b'N', b'G']);
+                let is_png = head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
                 let is_jpeg = head.starts_with(&[0xFF, 0xD8, 0xFF]);
                 let is_gif = head.starts_with(b"GIF8");
                 let is_webp = head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP";
@@ -896,8 +910,21 @@ fn build_export_plan(
         };
 
         let (out_bytes, sanitized, stats) = if category == "screenshot" {
-            // Binary media is copied verbatim (checksum only), matching the
-            // bundle behaviour disclosed in the manifest notes.
+            // Media bytes are still copied verbatim, but the payload is
+            // residue-scanned first: bytes appended after a PNG IEND (or a
+            // text secret in a .png-named file) must refuse the export
+            // instead of bypassing the scan via the screenshot label.
+            let lossy = String::from_utf8_lossy(&bytes);
+            let findings = export_residue_findings(&lossy, redactor);
+            if findings.len() >= SECRET_SCAN_MAX_FINDINGS {
+                scan_truncated = true;
+            }
+            for finding in &findings {
+                *residue_kinds
+                    .entry(finding.label().to_string())
+                    .or_insert(0) += 1;
+                residue_files.insert(rel.clone());
+            }
             (bytes, false, ExportSanitizeStats::default())
         } else {
             let Ok(text) = String::from_utf8(bytes) else {
@@ -2616,19 +2643,25 @@ async fn prune(ctx: &CliContext, args: &crate::cli::ReportPruneArgs) -> Result<C
             format!("could not canonicalize artifacts dir: {error}"),
         )
     })?;
+    // The deletion target must be a DIRECT child of the canonical runs
+    // directory: the artifacts root or the runs root itself (reachable via
+    // a planted symlink) must never be a prune target.
+    let runs_base = std::fs::canonicalize(base.join("runs")).unwrap_or_else(|_| base.join("runs"));
     let mut validated: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut unsafe_paths: Vec<String> = Vec::new();
     let mut missing_paths: Vec<String> = Vec::new();
     for run in &removable {
         let candidate = ctx.paths.artifacts_dir.join(&run.path);
         match std::fs::canonicalize(&candidate) {
-            Ok(canonical) if canonical.starts_with(&base) => {
+            Ok(canonical) if canonical.parent() == Some(runs_base.as_path()) => {
                 fn contains_symlink(dir: &Path, depth: usize) -> bool {
+                    // Fail closed: depth exhaustion or an unreadable subtree
+                    // is unsafe, never "safe".
                     if depth > 8 {
-                        return false;
+                        return true;
                     }
                     let Ok(entries) = std::fs::read_dir(dir) else {
-                        return false;
+                        return true;
                     };
                     for entry in entries.flatten() {
                         let Ok(ft) = entry.file_type() else { continue };

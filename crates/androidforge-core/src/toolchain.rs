@@ -161,7 +161,7 @@ pub fn parse_remote_adb_port(value: &str) -> Result<u16> {
 /// A validated remote ADB server target (`tcp:<host>:<port>`). Construct via
 /// [`RemoteAdbServer::new`], [`RemoteAdbServer::parse`] or
 /// [`parse_remote_adb_server`] so the loopback/LAN checks always run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RemoteAdbServer {
     /// Bare host: IPv4, bracket-free IPv6, `localhost` or a LAN hostname.
     host: String,
@@ -237,6 +237,21 @@ impl RemoteAdbServer {
                 .parse::<IpAddr>()
                 .map(|ip| ip.is_loopback())
                 .unwrap_or(false)
+    }
+}
+
+impl<'de> Deserialize<'de> for RemoteAdbServer {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            host: String,
+            port: u16,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(&raw.host, raw.port).map_err(serde::de::Error::custom)
     }
 }
 

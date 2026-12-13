@@ -209,16 +209,35 @@ impl App {
                     }
                 }
             }
-            AppEvent::Comparison(result) => {
+            AppEvent::JobPanicked => {
+                self.refresh.in_flight.clear();
                 self.compare.loading = false;
-                match result {
-                    Ok(value) => {
-                        self.compare.comparison = Some(value);
-                        self.compare.error = None;
-                    }
-                    Err(error) => {
-                        self.compare.error = Some(error);
-                        self.compare.comparison = None;
+                self.toast(
+                    "A background job panicked; loading state was reset. Retry the operation."
+                        .to_string(),
+                    ToastLevel::Error,
+                );
+            }
+            AppEvent::Comparison {
+                current,
+                baseline,
+                result,
+            } => {
+                // Apply only the exact pair that is still picked; a stale
+                // arrival must not clear the spinner of a newer request.
+                if self.compare.current.as_deref() == Some(current.as_str())
+                    && self.compare.baseline == baseline
+                {
+                    self.compare.loading = false;
+                    match result {
+                        Ok(value) => {
+                            self.compare.comparison = Some(value);
+                            self.compare.error = None;
+                        }
+                        Err(error) => {
+                            self.compare.error = Some(error);
+                            self.compare.comparison = None;
+                        }
                     }
                 }
             }

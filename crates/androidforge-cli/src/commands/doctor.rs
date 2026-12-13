@@ -165,6 +165,8 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
         ("java", toolchain.java.clone(), Some("-version")),
         ("maestro", toolchain.maestro.clone(), Some("--version")),
     ];
+    let probe_count = probe_specs.len();
+    let probe_names: Vec<&'static str> = probe_specs.iter().map(|(name, _, _)| *name).collect();
     let mut probe_tasks = tokio::task::JoinSet::new();
     for (index, (name, path, version_arg)) in probe_specs.into_iter().enumerate() {
         let java_path = toolchain.java.clone();
@@ -181,10 +183,27 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
             (index, name, info)
         });
     }
-    let mut probed: Vec<Option<(&'static str, androidforge_core::model::ToolInfo)>> = vec![None; 5];
+    let mut probed: Vec<Option<(&'static str, androidforge_core::model::ToolInfo)>> =
+        vec![None; probe_count];
     while let Some(joined) = probe_tasks.join_next().await {
         if let Ok((index, name, info)) = joined {
             probed[index] = Some((name, info));
+        }
+    }
+    // A panicked/cancelled probe task joins as Err with no index payload:
+    // surface every missing probe as degraded instead of dropping its
+    // check and ToolInfo entirely.
+    for (index, name) in probe_names.iter().enumerate() {
+        if probed[index].is_none() {
+            probed[index] = Some((
+                name,
+                androidforge_core::model::ToolInfo::degraded(
+                    *name,
+                    String::new(),
+                    None,
+                    "probe task failed or was cancelled",
+                ),
+            ));
         }
     }
     for entry in probed.into_iter().flatten() {
@@ -384,6 +403,38 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
     let mut capped_sessions: Vec<_> = active_sessions.iter().map(|s| (*s).clone()).collect();
     capped_sessions.extend(terminal_sessions.into_iter().take(10));
     let sessions_summary = serde_json::json!({"total": sessions.len(), "by_state": sessions_by_state, "active": active_sessions.len(), "tombstones": tombstones, "inline_cap_terminal": 10, "truncated": sessions_truncated});
+    // Remote ADB status is folded into checks BEFORE the aggregate status
+    // is computed, so a configured-but-unreachable remote server degrades
+    // the report instead of hiding in a JSON-only field.
+    let mut remote_context_error: Option<String> = None;
+    let remote_status = match crate::context::CliContext::new(cli) {
+        Ok(remote_ctx) => Some(crate::commands::devices::remote_doctor_status(&remote_ctx).await),
+        Err(error) => {
+            remote_context_error = Some(error.message().to_string());
+            None
+        }
+    };
+    if let Some(remote) = &remote_status
+        && let Ok(value) = serde_json::to_value(remote)
+        && value.get("configured").and_then(serde_json::Value::as_bool) == Some(true)
+        && value.get("reachable").and_then(serde_json::Value::as_bool) != Some(true)
+    {
+        let detail = value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+            .unwrap_or("configured remote ADB server is unreachable")
+            .to_string();
+        checks.push(Check {
+            name: "remote_adb".to_string(),
+            status: "warn".to_string(),
+            detail,
+            path: value
+                .get("endpoint")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        });
+    }
     let status = if checks.iter().any(|check| check.status == "error") {
         "error"
     } else if checks.iter().any(|check| check.status == "warn") {
@@ -439,16 +490,15 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
     let mut success = CommandSuccess::new("doctor", result, human);
     // Remote ADB runner status (additive v1 field): configured endpoint,
     // reachability, version and device count via the shared device helper.
-    match crate::context::CliContext::new(cli) {
-        Ok(ctx) => {
-            let remote = crate::commands::devices::remote_doctor_status(&ctx).await;
-            if let Ok(value) = serde_json::to_value(&remote)
+    match &remote_status {
+        Some(remote) => {
+            if let Ok(value) = serde_json::to_value(remote)
                 && let Some(object) = success.result.as_object_mut()
             {
                 object.insert("remote_adb".to_string(), value);
             }
         }
-        Err(error) => {
+        None => {
             if let Some(object) = success.result.as_object_mut() {
                 object.insert(
                     "remote_adb".to_string(),
@@ -456,14 +506,15 @@ pub async fn doctor(cli: &Cli) -> Result<CommandSuccess> {
                         "configured": false,
                         "endpoint": null,
                         "reachable": false,
-                        "error": error.message().to_string(),
+                        "error": remote_context_error.clone().unwrap_or_default(),
                     }),
                 );
             }
         }
     }
-    if status == "error" {
+    if status == "error" || report.checks.iter().any(|check| check.blocking) {
         success.exit_code = 3;
+        success = success.with_status("failed");
     }
     Ok(success)
 }
@@ -636,6 +687,7 @@ pub(crate) async fn inspect_tool(
     let Some(path) = path else {
         return androidforge_core::model::ToolInfo::missing(name, "not found");
     };
+    let mut probe_error: Option<String> = None;
     let probe = if let Some(arg) = version_arg {
         let mut spec = CommandSpec::new(path.to_string_lossy().into_owned())
             .args([arg])
@@ -662,16 +714,22 @@ pub(crate) async fn inspect_tool(
                         .unwrap_or_default(),
                 );
         }
-        Runner::new(trace).run(spec).await.ok().map(|output| {
-            let text = output.combined_text();
-            let first = text
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("unknown")
-                .trim()
-                .to_string();
-            (first, output.success && !output.timed_out)
-        })
+        match Runner::new(trace).run(spec).await {
+            Ok(output) => {
+                let text = output.combined_text();
+                let first = text
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("unknown")
+                    .trim()
+                    .to_string();
+                Some((first, output.success && !output.timed_out))
+            }
+            Err(error) => {
+                probe_error = Some(error.to_string());
+                None
+            }
+        }
     } else {
         None
     };
@@ -679,6 +737,17 @@ pub(crate) async fn inspect_tool(
         Some((text, ok)) => (Some(text), ok),
         None => (None, false),
     };
+    if version_arg.is_some() && version.is_none() {
+        return androidforge_core::model::ToolInfo::degraded(
+            name,
+            path.to_string_lossy().into_owned(),
+            None,
+            format!(
+                "version probe failed to run: {}",
+                probe_error.as_deref().unwrap_or("unknown error")
+            ),
+        );
+    }
     if version_arg.is_some() {
         let reason = tool_probe_degraded_reason(name, version.as_deref(), probe_ok)
             .or_else(|| maestro_java_home_reason(name, java));

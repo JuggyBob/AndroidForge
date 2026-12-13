@@ -50,14 +50,20 @@ pub fn safe_join(run_dir: &Path, relative: &str) -> Result<PathBuf> {
         }
     }
     let joined = run_dir.join(relative);
-    if joined.exists() {
+    // Gate on symlink_metadata (present for dangling links too), never on
+    // exists(): a dangling symlink must not skip the containment check and
+    // then be followed by a later read/open.
+    if joined.symlink_metadata().is_ok() {
         let run_canonical = normalize_path(
             run_dir
                 .canonicalize()
-                .unwrap_or_else(|_| run_dir.to_path_buf()),
+                .map_err(|_| DesktopError::PathOutsideRun)?,
         );
-        let joined_canonical =
-            normalize_path(joined.canonicalize().unwrap_or_else(|_| joined.clone()));
+        let joined_canonical = normalize_path(
+            joined
+                .canonicalize()
+                .map_err(|_| DesktopError::PathOutsideRun)?,
+        );
         if !joined_canonical.starts_with(&run_canonical) {
             return Err(DesktopError::PathOutsideRun);
         }

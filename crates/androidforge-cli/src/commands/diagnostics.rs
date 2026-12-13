@@ -1,6 +1,7 @@
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
+use std::time::Instant;
 
 use androidforge_core::error::{ErrorCode, ForgeError, Result};
 use androidforge_core::model::{ArtifactRef, Device};
@@ -245,7 +246,18 @@ async fn record_extract_frames(
     device: &Device,
     args: &RecordExtractArgs,
 ) -> Result<CommandSuccess> {
-    let ffmpeg = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).find_map(|dir| { let candidate = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }); candidate.is_file().then_some(candidate) })).ok_or_else(|| ForgeError::new(ErrorCode::ToolNotFound, "ffmpeg was not found on PATH").with_suggestion("Install ffmpeg to extract frames from recordings, or use `capture record stop` artifacts directly."))?;
+    if !args.fps.is_finite() || args.fps <= 0.0 || args.fps > 120.0 {
+        return Err(ForgeError::invalid_argument(format!(
+            "fps must be finite and between 0 and 120 (got {})",
+            args.fps
+        )));
+    }
+    if args.max_frames == 0 {
+        return Err(ForgeError::invalid_argument(
+            "max-frames must be at least 1",
+        ));
+    }
+    let ffmpeg = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).find_map(|dir| { if !dir.is_absolute() { return None; } let candidate = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }); candidate.is_file().then_some(candidate) })).ok_or_else(|| ForgeError::new(ErrorCode::ToolNotFound, "ffmpeg was not found on PATH").with_suggestion("Install ffmpeg to extract frames from recordings, or use `capture record stop` artifacts directly."))?;
     let input = if args.input.is_absolute() {
         args.input.clone()
     } else {
@@ -261,14 +273,16 @@ async fn record_extract_frames(
     let max_frames = args.max_frames;
     let serial = device.serial.clone();
     execute_in_run!(ctx, "capture.record.extract-frames", Some("record extract-frames"), Some(session), Some(device), true, |run| async {
-        let frames_dir = run.dir.join("frames");
+        let frames_dir = run.dir.join(format!("frames-{}", androidforge_core::util::new_run_token()));
         std::fs::create_dir_all(&frames_dir).map_err(|error| ForgeError::new(ErrorCode::ArtifactWriteFailed, format!("could not create frames dir: {error}")))?;
         let pattern = frames_dir.join("frame-%04d.png");
-        let spec = androidforge_process::CommandSpec::new(ffmpeg.to_string_lossy().into_owned()).args(["-y".to_string(), "-i".to_string(), input.to_string_lossy().into_owned(), "-vf".to_string(), format!("fps={fps}"), pattern.to_string_lossy().into_owned()]).timeout(Duration::from_secs(300)).hide_window(true).trace(ctx.trace);
+        let spec = androidforge_process::CommandSpec::new(ffmpeg.to_string_lossy().into_owned()).args(["-y".to_string(), "-i".to_string(), input.to_string_lossy().into_owned(), "-vf".to_string(), format!("fps={fps}"), "-frames:v".to_string(), max_frames.max(1).to_string(), pattern.to_string_lossy().into_owned()]).timeout(Duration::from_secs(300)).hide_window(true).trace(ctx.trace);
         let output = androidforge_process::Runner::new(ctx.trace).run(spec).await.map_err(ForgeError::from)?;
         if !output.success { return Err(ForgeError::new(ErrorCode::CommandFailed, "ffmpeg frame extraction failed").with_context_string("stderr", output.stderr_text().chars().take(2000).collect::<String>())); }
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&frames_dir).map_err(|error| ForgeError::new(ErrorCode::ArtifactWriteFailed, format!("could not list extracted frames: {error}")))?.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))).collect();
-        files.sort(); files.truncate(max_frames.max(1));
+        let canonical_frames = std::fs::canonicalize(&frames_dir).unwrap_or_else(|_| frames_dir.clone());
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&frames_dir).map_err(|error| ForgeError::new(ErrorCode::ArtifactWriteFailed, format!("could not list extracted frames: {error}")))?.flatten().filter(|entry| { entry.file_type().is_ok_and(|kind| kind.is_file()) }).map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) && std::fs::canonicalize(path).is_ok_and(|canonical| canonical.starts_with(&canonical_frames))).collect();
+        files.sort_by_key(|path| path.file_stem().and_then(|stem| stem.to_string_lossy().split('-').next_back()?.parse::<u64>().ok()).unwrap_or(u64::MAX));
+        files.truncate(max_frames.max(1));
         let mut artifacts = Vec::new();
         for file in &files { let rel = format!("frames/{}", file.file_name().unwrap_or_default().to_string_lossy()); let bytes = std::fs::read(file).map_err(|error| ForgeError::new(ErrorCode::ArtifactWriteFailed, format!("could not read frame {}: {error}", file.display())))?; artifacts.push(run.write_binary_artifact(&rel, "frame", Some("Extracted recording frame"), &bytes)?); }
         Ok(success("capture.record.extract-frames", serde_json::json!({"input": input.to_string_lossy(), "fps": fps, "frame_count": artifacts.len(), "frames": artifacts}), format!("Extracted {} frame(s) at {fps} fps\n", artifacts.len())).with_session(session.id.clone()).with_device(serial.clone()))
@@ -362,10 +376,7 @@ async fn record_stop(
         .with_suggestion("Run `androidforge capture record start` first.")
         .session(session.id.clone()));
     };
-    let mut run = RunContext::open(&ctx.paths.artifacts_dir, &state.run_id, ctx.redactor())?;
-    let step = run.start_step("capture.record.stop", "capture record stop")?;
     if ctx.dry_run {
-        run.finish_step_skipped(step, "dry run")?;
         return Ok(success(
             "capture.record.stop",
             serde_json::json!({"dry_run": true, "run_id": state.run_id}),
@@ -374,6 +385,8 @@ async fn record_stop(
         .with_session(session.id.clone())
         .with_run(state.run_id));
     }
+    let mut run = RunContext::open(&ctx.paths.artifacts_dir, &state.run_id, ctx.redactor())?;
+    let step = run.start_step("capture.record.stop", "capture record stop")?;
     let result = recorder.stop(&session.id, &mut run, ctx.trace).await;
     match result {
         Ok(outcome) => {
@@ -976,7 +989,7 @@ async fn frames(ctx: &CliContext, args: &DiagnosticsFramesArgs) -> Result<Comman
             if let Some(duration) = duration {
                 tokio::time::sleep(duration).await;
             }
-            let text = adb
+            let output = adb
                 .shell_args(
                     &serial,
                     &[
@@ -987,8 +1000,9 @@ async fn frames(ctx: &CliContext, args: &DiagnosticsFramesArgs) -> Result<Comman
                     Some(timeout),
                     Some(16 * 1024 * 1024),
                 )
-                .await?
-                .stdout_text();
+                .await?;
+            let gfx_truncated = output.stdout_truncated;
+            let text = output.stdout_text();
             let mut report = frames_report_from_gfxinfo(
                 &text,
                 &package,
@@ -996,6 +1010,11 @@ async fn frames(ctx: &CliContext, args: &DiagnosticsFramesArgs) -> Result<Comman
                 &now_rfc3339(),
                 DEFAULT_MIN_FRAMES,
             );
+            if gfx_truncated {
+                report
+                    .warnings
+                    .push("gfxinfo output was truncated at the 16 MiB cap; frame totals are computed from a partial dump".to_string());
+            }
             report.reset_before_collection = reset;
             report.run_id = Some(run.run_id.clone());
             report.run_dir = Some(run.dir.to_string_lossy().into_owned());
@@ -1931,11 +1950,12 @@ async fn capture_contrast(ctx: &CliContext, args: &CaptureContrastArgs) -> Resul
     ))
 }
 
-/// Extra redaction is strictly opt-in. With no `--redact-patterns` the original
-/// byte-for-byte behavior is preserved: no extra rules are applied at all.
+/// Extra patterns are additive on top of the configured/built-in rules:
+/// with no `--redact-patterns` the configured redactor still runs, so
+/// stdout envelopes never bypass built-in secret rules.
 fn logcat_redactor(ctx: &CliContext, patterns: &[String]) -> Option<Redactor> {
     if patterns.is_empty() {
-        return None;
+        return Some(ctx.redactor());
     }
     Some(Redactor::with_literal_prefixes(
         true,
@@ -1952,6 +1972,36 @@ fn redact_logcat_result(result: &mut LogcatResult, redactor: &Redactor) {
     result.raw_bytes = result.raw.len() as u64;
     result.filtered_bytes = result.filtered.len() as u64;
     result.crash_bytes = result.crash_buffer.len() as u64;
+}
+
+fn load_sidecar_patterns(ctx: &CliContext, session_id: &str, run_id: Option<&str>) -> Vec<String> {
+    let sidecar = redaction_sidecar_path(ctx, session_id);
+    let Ok(value) = read_json::<serde_json::Value>(&sidecar) else {
+        return Vec::new();
+    };
+    if let Some(owner) = value.get("session_id").and_then(serde_json::Value::as_str)
+        && owner != session_id
+    {
+        return Vec::new();
+    }
+    if let (Some(expected), Some(recorded)) = (
+        run_id,
+        value.get("run_id").and_then(serde_json::Value::as_str),
+    ) && recorded != expected
+    {
+        return Vec::new();
+    }
+    value
+        .get("patterns")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn redaction_sidecar_path(ctx: &CliContext, session_id: &str) -> std::path::PathBuf {
@@ -2100,17 +2150,30 @@ async fn logcat_capture_poll(
         .session(session.id.clone())
     })?;
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let raw_path = std::path::PathBuf::from(&state.run_dir).join(&state.raw_relative_path);
-    let total = std::fs::metadata(&raw_path).map(|m| m.len()).unwrap_or(0);
-    let reset = args.offset > total;
-    let start = if reset { 0 } else { args.offset };
-    let cap = args.max_bytes.unwrap_or(256 * 1024).min(4 * 1024 * 1024);
+    // Resolve the state-controlled path inside the run dir (a tampered
+    // state must not let poll read arbitrary host files).
+    let run_dir = std::path::PathBuf::from(&state.run_dir);
+    let raw_path = androidforge_core::artifact::safe_join(&run_dir, &state.raw_relative_path)
+        .map_err(|error| {
+            ForgeError::new(
+                ErrorCode::InvalidArgument,
+                format!("capture path escapes its run directory: {error}"),
+            )
+            .session(session.id.clone())
+        })?;
     let mut file = std::fs::File::open(&raw_path).map_err(|error| {
         ForgeError::new(
             ErrorCode::FileNotFound,
             format!("could not open capture file: {error}"),
         )
     })?;
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let reset = args.offset > total;
+    let start = if reset { 0 } else { args.offset };
+    let cap = args
+        .max_bytes
+        .unwrap_or(256 * 1024)
+        .clamp(1, 4 * 1024 * 1024);
     file.seek(SeekFrom::Start(start)).map_err(|error| {
         ForgeError::new(
             ErrorCode::ArtifactWriteFailed,
@@ -2124,8 +2187,29 @@ async fn logcat_capture_poll(
             format!("could not read capture file: {error}"),
         )
     })?;
+    // Hold back a trailing partial line (and any split UTF-8 tail) unless at
+    // EOF: emitting it now would fracture the record across polls and could
+    // split a secret across chunks so neither half matches a redactor.
+    let raw_end = start + bytes.len() as u64;
+    if raw_end < total {
+        match bytes.iter().rposition(|byte| *byte == b'\n') {
+            Some(pos) => bytes.truncate(pos + 1),
+            None => bytes.clear(),
+        }
+    }
     let next_offset = start + bytes.len() as u64;
-    let text = ctx.redactor().redact(&String::from_utf8_lossy(&bytes));
+    // Apply the capture's custom sidecar patterns too, not only config rules.
+    let sidecar_patterns = load_sidecar_patterns(ctx, &session.id, Some(&state.run_id));
+    let poll_redactor = if sidecar_patterns.is_empty() {
+        ctx.redactor()
+    } else {
+        Redactor::with_literal_prefixes(
+            true,
+            &sidecar_patterns,
+            &ctx.config.file.redaction.patterns,
+        )
+    };
+    let text = poll_redactor.redact(&String::from_utf8_lossy(&bytes));
     let lines: Vec<String> = text.lines().map(str::to_string).collect();
     Ok(success("diagnostics.logcat.capture-poll", serde_json::json!({"lines": lines, "line_count": lines.len(), "offset": args.offset, "next_offset": next_offset, "total_bytes": total, "buffer_reset": reset, "truncated": next_offset < total}), format!("Capture delta: {} new bytes (offset {} -> {})\n", bytes.len(), args.offset, next_offset)).with_session(session.id).with_device(state.serial))
 }
@@ -2145,7 +2229,12 @@ async fn logcat_poll(ctx: &CliContext, args: &LogcatPollArgs) -> Result<CommandS
     )
     .await?;
     let total = peek.line_count;
-    let reset = args.cursor > total;
+    // The cursor indexes a sliding newest-N window, not an absolute buffer
+    // position: once the window is full, a caught-up cursor can never
+    // advance by skipping. Treat that as a reset (full window) instead of
+    // silently empty deltas forever.
+    let full_window = peek.truncated || total >= window;
+    let reset = args.cursor > total || (full_window && args.cursor > 0 && args.cursor >= total);
     let start = if reset {
         0
     } else {
@@ -2363,7 +2452,7 @@ pub async fn stream_logcat_watch(cli: &crate::cli::Cli, args: &LogcatWatchArgs) 
         .map_err(|error| ForgeError::invalid_argument(format!("invalid --grep: {error}")))?;
     let level = args.level.as_deref().and_then(priority).unwrap_or(0);
     let package = args.package.as_deref();
-    let pids = if let Some(package) = package {
+    let mut pids = if let Some(package) = package {
         adb.shell_args(
             &device.serial,
             &["pidof".to_string(), package.to_string()],
@@ -2388,7 +2477,8 @@ pub async fn stream_logcat_watch(cli: &crate::cli::Cli, args: &LogcatWatchArgs) 
             "note: the package process was not running; only lines mentioning the package name will be kept"
         );
     }
-    let mut child = tokio::process::Command::new(&adb.adb)
+    let mut command = tokio::process::Command::new(&adb.adb);
+    command
         .arg("-s")
         .arg(&device.serial)
         .arg("shell")
@@ -2399,14 +2489,20 @@ pub async fn stream_logcat_watch(cli: &crate::cli::Cli, args: &LogcatWatchArgs) 
         .arg("1")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            ForgeError::new(
-                ErrorCode::CommandFailed,
-                format!("could not start logcat stream: {error}"),
-            )
-            .with_suggestion("Verify ADB is available and the device is online.")
-        })?;
+        .kill_on_drop(true);
+    for (key, value) in adb.server_env() {
+        command.env(key, value);
+    }
+    if adb.remote_server().is_none() {
+        command.env_remove("ADB_SERVER_SOCKET");
+    }
+    let mut child = command.spawn().map_err(|error| {
+        ForgeError::new(
+            ErrorCode::CommandFailed,
+            format!("could not start logcat stream: {error}"),
+        )
+        .with_suggestion("Verify ADB is available and the device is online.")
+    })?;
     let stdout = child
         .stdout
         .take()
@@ -2415,13 +2511,22 @@ pub async fn stream_logcat_watch(cli: &crate::cli::Cli, args: &LogcatWatchArgs) 
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut emitted = 0usize;
+    let mut last_pid_refresh = Instant::now();
     loop {
         let line = tokio::select! {
             _ = &mut deadline => break,
             line = lines.next_line() => line,
         };
-        let Ok(Some(line)) = line else {
-            break;
+        let line = match line {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                let _ = child.kill().await;
+                return Err(ForgeError::new(
+                    ErrorCode::CommandFailed,
+                    format!("logcat watch stream failed: {error}"),
+                ));
+            }
         };
         let Some(mut record) = parse_threadtime_line(&line) else {
             continue;
@@ -2429,8 +2534,31 @@ pub async fn stream_logcat_watch(cli: &crate::cli::Cli, args: &LogcatWatchArgs) 
         if priority(&record.level).unwrap_or(0) < level {
             continue;
         }
-        let crash = record.level == "F" || record.message.contains("FATAL EXCEPTION");
+        let crash = record.level == "F"
+            || record.level == "A"
+            || record.message.contains("FATAL EXCEPTION");
         let anr = record.message.contains("ANR in ");
+        if package.is_some() && last_pid_refresh.elapsed() >= Duration::from_secs(5) {
+            last_pid_refresh = Instant::now();
+            if let Ok(output) = adb
+                .shell_args(
+                    &device.serial,
+                    &["pidof".to_string(), package.unwrap_or_default().to_string()],
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+            {
+                let refreshed: Vec<u32> = output
+                    .stdout_text()
+                    .split_whitespace()
+                    .filter_map(|value| value.parse().ok())
+                    .collect();
+                if !refreshed.is_empty() {
+                    pids = refreshed;
+                }
+            }
+        }
         if !watch_record_allowed(
             &record,
             package,
@@ -2471,9 +2599,23 @@ pub async fn stream_logcat_watch(cli: &crate::cli::Cli, args: &LogcatWatchArgs) 
         {
             object.insert("redaction_applied".to_string(), serde_json::json!(true));
         }
-        println!("{}", serde_json::to_string(&event_json)?);
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
+        {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            match writeln!(stdout, "{}", serde_json::to_string(&event_json)?) {
+                Ok(()) => {
+                    let _ = stdout.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => break,
+                Err(error) => {
+                    let _ = child.kill().await;
+                    return Err(ForgeError::new(
+                        ErrorCode::CommandFailed,
+                        format!("could not write logcat watch event: {error}"),
+                    ));
+                }
+            }
+        }
         emitted += 1;
         if emitted >= args.max_events.max(1) {
             break;
@@ -2506,7 +2648,8 @@ fn watch_record_allowed(
     anr_only: bool,
     regex: Option<&regex::Regex>,
 ) -> bool {
-    let crash = record.level == "F" || record.message.contains("FATAL EXCEPTION");
+    let crash =
+        record.level == "F" || record.level == "A" || record.message.contains("FATAL EXCEPTION");
     let anr = record.message.contains("ANR in ");
     let grep_match =
         regex.is_some_and(|regex| regex.is_match(&record.message) || regex.is_match(&record.tag));
@@ -2540,31 +2683,18 @@ async fn logcat_start(ctx: &CliContext, args: &LogcatStartArgs) -> Result<Comman
         .with_session(session.id)
         .with_device(device.serial));
     }
-    // Persist the sidecar before starting the detached capture so a failed
-    // write can never leave an unredacted capture with no record of the prefixes.
-    if !args.redact_patterns.is_empty() {
+    // Refuse to clobber an active capture sidecar, and delete any stale
+    // sidecar from a previous failed start so it can never contaminate
+    // this capture (stop only honours a sidecar bound to this run).
+    {
         let pre_stream = LogcatStream::new(ctx.adb()?, ctx.paths.clone());
         if pre_stream.load(&session.id)?.is_some() {
             return Err(ForgeError::new(ErrorCode::DeviceBusy, "a logcat capture is already active for this session; refusing to overwrite its redaction sidecar").with_suggestion("Stop the current capture first, then start a new one.").session(session.id.clone()));
         }
-        let sidecar = redaction_sidecar_path(ctx, &session.id);
-        if let Some(parent) = sidecar.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                ForgeError::new(
-                    ErrorCode::ArtifactWriteFailed,
-                    format!("could not create {}: {error}", parent.display()),
-                )
-            })?;
+        let stale = redaction_sidecar_path(ctx, &session.id);
+        if stale.is_file() {
+            let _ = std::fs::remove_file(&stale);
         }
-        write_json_atomic(
-            &sidecar,
-            &serde_json::json!({
-                "schema_version": 1,
-                "session_id": session.id,
-                "patterns": args.redact_patterns,
-                "created_at": now_rfc3339(),
-            }),
-        )?;
     }
     let stream = LogcatStream::new(ctx.adb()?, ctx.paths.clone());
     let mut scope = RunScope::begin(
@@ -2576,6 +2706,40 @@ async fn logcat_start(ctx: &CliContext, args: &LogcatStartArgs) -> Result<Comman
         true,
     )
     .await?;
+    // Persist the sidecar bound to this run before starting the detached
+    // capture so a failed write can never leave an unredacted capture with
+    // no record of the prefixes; removed again if the start fails.
+    let mut wrote_sidecar = false;
+    if !args.redact_patterns.is_empty() {
+        let sidecar = redaction_sidecar_path(ctx, &session.id);
+        if let Some(parent) = sidecar.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                ForgeError::new(
+                    ErrorCode::ArtifactWriteFailed,
+                    format!("could not create {}: {error}", parent.display()),
+                )
+            })?;
+        }
+        let write_result = write_json_atomic(
+            &sidecar,
+            &serde_json::json!({
+                "schema_version": 1,
+                "session_id": session.id,
+                "run_id": scope.run.run_id,
+                "patterns": args.redact_patterns,
+                "created_at": now_rfc3339(),
+            }),
+        );
+        match write_result {
+            Ok(()) => {
+                wrote_sidecar = true;
+            }
+            Err(error) => {
+                let _ = scope.finish_failure(&error, Vec::new());
+                return Err(error);
+            }
+        }
+    }
     let result = stream
         .start(
             &session.id,
@@ -2632,6 +2796,9 @@ async fn logcat_start(ctx: &CliContext, args: &LogcatStartArgs) -> Result<Comman
             .with_run(run_id))
         }
         Err(error) => {
+            if wrote_sidecar {
+                let _ = std::fs::remove_file(redaction_sidecar_path(ctx, &session.id));
+            }
             let _ = scope.finish_failure(&error, Vec::new());
             Err(error)
         }
@@ -2648,10 +2815,7 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
         )
         .session(session.id.clone()));
     };
-    let mut run = RunContext::open(&ctx.paths.artifacts_dir, &state.run_id, ctx.redactor())?;
-    let step = run.start_step("diagnostics.logcat.stop", "diagnostics logcat stop")?;
     if ctx.dry_run {
-        run.finish_step_skipped(step, "dry run")?;
         return Ok(success(
             "diagnostics.logcat.stop",
             serde_json::json!({"dry_run": true, "run_id": state.run_id}),
@@ -2660,6 +2824,8 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
         .with_session(session.id)
         .with_run(state.run_id));
     }
+    let mut run = RunContext::open(&ctx.paths.artifacts_dir, &state.run_id, ctx.redactor())?;
+    let step = run.start_step("diagnostics.logcat.stop", "diagnostics logcat stop")?;
     // The detached capture writes its raw file continuously. Stop that process
     // first, then apply the sidecar prefixes to the raw file *before*
     // `LogcatStream::stop` reads it, redacts with configured rules and registers
@@ -2667,6 +2833,7 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
     // capture text and the run report without changing the stream's state schema.
     let sidecar = redaction_sidecar_path(ctx, &session.id);
     let mut extra_redaction = false;
+    let mut extra_patterns: Option<Vec<String>> = None;
     if sidecar.is_file() {
         let value: serde_json::Value = match read_json(&sidecar) {
             Ok(value) => value,
@@ -2676,11 +2843,9 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
                     .with_suggestion(format!("The capture process was stopped. Delete the corrupt sidecar {} and re-run stop to finalize without custom patterns, or discard the capture state manually.", sidecar.display()))
                     .session(session.id.clone());
                 let _ = run.finish_step_failure(step, &wrapped, Vec::new());
-                if state.finalize_on_stop {
-                    let _ = run.finalize_failure(&wrapped);
-                } else {
-                    let _ = run.save();
-                }
+                // Recoverable: keep the run non-terminal so deleting the
+                // sidecar and re-running stop can still finalize it.
+                let _ = run.save();
                 return Err(wrapped);
             }
         };
@@ -2706,58 +2871,54 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
             Err(error) => {
                 let _ = androidforge_process::kill_tree_verified(state.local_pid, &["adb"]);
                 let _ = run.finish_step_failure(step, &error, Vec::new());
-                if state.finalize_on_stop {
-                    let _ = run.finalize_failure(&error);
-                } else {
-                    let _ = run.save();
-                }
+                let _ = run.save();
                 return Err(error);
             }
         };
-        extra_redaction = !patterns.is_empty();
-        if extra_redaction {
-            let state = stream.load(&session.id)?.ok_or_else(|| {
-                ForgeError::new(
-                    ErrorCode::SessionExpired,
-                    "logcat redaction sidecar has no matching capture state",
-                )
-                .session(session.id.clone())
-            })?;
-            let _ = androidforge_process::kill_tree_verified(state.local_pid, &["adb"]);
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let raw_path = std::path::PathBuf::from(&state.run_dir).join(&state.raw_relative_path);
-            if raw_path.is_file() {
-                let file = std::fs::File::open(&raw_path).map_err(|error| {
-                    ForgeError::new(
-                        ErrorCode::FileNotFound,
-                        format!("could not open {}: {error}", raw_path.display()),
-                    )
-                })?;
-                let limit = (state.max_bytes as usize).saturating_add(4096);
-                let mut bytes = Vec::new();
-                file.take(limit as u64)
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| {
-                        ForgeError::new(
-                            ErrorCode::InvalidArgument,
-                            format!("could not read {}: {error}", raw_path.display()),
-                        )
-                    })?;
-                let text = String::from_utf8_lossy(&bytes);
-                let redactor = Redactor::with_literal_prefixes(
-                    true,
-                    &patterns,
-                    &ctx.config.file.redaction.patterns,
-                );
-                write_atomic(&raw_path, redactor.redact(&text).as_bytes())?;
+        // A sidecar bound to another session/run is stale evidence from a
+        // failed earlier start: discard it instead of redacting this capture
+        // with unrelated patterns.
+        let sidecar_owner_ok = value
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|owner| owner == session.id)
+            && value
+                .get("run_id")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|run_id| run_id == state.run_id);
+        if !sidecar_owner_ok {
+            let _ = std::fs::remove_file(&sidecar);
+            extra_redaction = false;
+        } else {
+            extra_redaction = !patterns.is_empty();
+            if extra_redaction {
+                extra_patterns = Some(patterns);
             }
         }
     }
-    let result = stream.stop(&session.id, &mut run).await;
+    let result = match &extra_patterns {
+        Some(patterns) => {
+            stream
+                .stop_with_redactor(
+                    &session.id,
+                    &mut run,
+                    Some(Redactor::with_literal_prefixes(
+                        true,
+                        patterns,
+                        &ctx.config.file.redaction.patterns,
+                    )),
+                )
+                .await
+        }
+        None => stream.stop(&session.id, &mut run).await,
+    };
     match result {
         Ok(mut outcome) => {
-            if extra_redaction {
-                let _ = std::fs::remove_file(&sidecar);
+            if extra_redaction && std::fs::remove_file(&sidecar).is_err() {
+                outcome.notes.push(format!(
+                    "the redaction sidecar {} could not be removed; delete it manually so it cannot contaminate a later capture",
+                    sidecar.display()
+                ));
             }
             let artifacts = outcome_artifacts(
                 &run,
@@ -2769,7 +2930,13 @@ async fn logcat_stop(ctx: &CliContext) -> Result<CommandSuccess> {
                     "custom literal-prefix redaction was applied to the captured text".to_string(),
                 );
             }
-            let mut value = serde_json::to_value(&outcome)?;
+            let mut value = serde_json::to_value(&outcome).unwrap_or_else(|_| {
+                serde_json::json!({
+                    "raw_artifact": outcome.raw_artifact,
+                    "filtered_artifact": outcome.filtered_artifact,
+                    "crash_artifact": outcome.crash_artifact,
+                })
+            });
             if extra_redaction && let Some(object) = value.as_object_mut() {
                 object.insert("redaction_applied".to_string(), serde_json::json!(true));
             }

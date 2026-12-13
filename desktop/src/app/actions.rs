@@ -956,10 +956,12 @@ impl App {
         let invocation = self
             .project_invocation(args)
             .timeout(Duration::from_secs(60));
-        self.spawn_event(ctx, move || {
-            AppEvent::Comparison(run_result::<crate::models::RunComparison>(
-                &runner, invocation,
-            ))
+        let event_current = current.clone();
+        let event_baseline = self.compare.baseline.clone();
+        self.spawn_event(ctx, move || AppEvent::Comparison {
+            current: event_current,
+            baseline: event_baseline,
+            result: run_result::<crate::models::RunComparison>(&runner, invocation),
         });
     }
 

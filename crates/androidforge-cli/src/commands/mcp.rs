@@ -1071,6 +1071,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "vars": {"type": "array", "items": {"type": "string"}},
                 "apk": {"type": "string"},
                 "confirm": {"type": "boolean"},
+                "dry_run": {"type": "boolean"},
             }),
             &["name", "session"],
         ),
@@ -3196,7 +3197,9 @@ fn tool_argv(name: &str, arguments: &Value) -> std::result::Result<Vec<String>, 
                 "--json".to_string(),
             ]);
             push_global(&mut argv, arguments);
-            if arg_bool(arguments, "confirm") {
+            if arg_bool(arguments, "dry_run") {
+                argv.push("--dry-run".to_string());
+            } else if arg_bool(arguments, "confirm") {
                 argv.push("--yes".to_string());
             }
             if let Some(phases) = arguments.get("phases").and_then(Value::as_array) {
@@ -3678,7 +3681,7 @@ fn append_generated_argv(
 ) -> std::result::Result<(), String> {
     argv.extend(command.path.split_whitespace().map(str::to_string));
     push_global(argv, arguments);
-    if command.path.starts_with("ui ") {
+    if command.path.starts_with("ui ") && command.safety != "read-only" {
         push_physical_globals(argv, arguments);
     }
     if !serial_is_array(command)

@@ -40,11 +40,11 @@ impl Rect {
     }
 
     pub fn width(&self) -> i32 {
-        (self.right - self.left).max(0)
+        (i64::from(self.right) - i64::from(self.left)).clamp(0, i64::from(i32::MAX)) as i32
     }
 
     pub fn height(&self) -> i32 {
-        (self.bottom - self.top).max(0)
+        (i64::from(self.bottom) - i64::from(self.top)).clamp(0, i64::from(i32::MAX)) as i32
     }
 
     pub fn area(&self) -> i64 {
@@ -52,7 +52,10 @@ impl Rect {
     }
 
     pub fn center(&self) -> (i32, i32) {
-        (self.left + self.width() / 2, self.top + self.height() / 2)
+        (
+            self.left.saturating_add(self.width() / 2),
+            self.top.saturating_add(self.height() / 2),
+        )
     }
 
     pub fn contains(&self, x: i32, y: i32) -> bool {
@@ -242,7 +245,11 @@ impl UiNode {
     pub fn short_label(&self) -> String {
         let mut parts = Vec::new();
         if let Some(text) = &self.text {
-            parts.push(format!("text={text:?}"));
+            if self.password {
+                parts.push("text=\"[password]\"".to_string());
+            } else {
+                parts.push(format!("text={text:?}"));
+            }
         }
         if let Some(desc) = &self.content_desc {
             parts.push(format!("desc={desc:?}"));
@@ -298,9 +305,10 @@ impl UiHierarchy {
         let mut nodes = Vec::new();
         let mut synthetic_root = None;
         let mut package_name = None;
+        let mut password_secrets: Vec<String> = Vec::new();
         for child in root_element.children().filter(|child| child.is_element()) {
             if child.tag_name().name() == "node" {
-                let id = add_node(child, None, 0, &mut nodes);
+                let id = add_node(child, None, 0, &mut nodes, &mut password_secrets);
                 if synthetic_root.is_none() {
                     synthetic_root = Some(id);
                 }
@@ -311,7 +319,7 @@ impl UiHierarchy {
         }
         // If the document root itself is a node (unusual but valid), include it.
         if nodes.is_empty() && root_element.tag_name().name() == "node" {
-            let id = add_node(root_element, None, 0, &mut nodes);
+            let id = add_node(root_element, None, 0, &mut nodes, &mut password_secrets);
             synthetic_root = Some(id);
             package_name = nodes[id].package.clone();
         }
@@ -322,8 +330,18 @@ impl UiHierarchy {
             )
             .with_suggestion("Retry the dump or inspect the current screen."));
         }
+        // Scrub password values from the retained raw XML as well: masking
+        // node text alone would still leak the secret via serialization.
+        let mut scrubbed_xml = xml.to_string();
+        for secret in &password_secrets {
+            if !secret.is_empty() {
+                scrubbed_xml = scrubbed_xml
+                    .replace(&format!("\"{secret}\""), "\"[password]\"")
+                    .replace(&format!("'{secret}'"), "'[password]'");
+            }
+        }
         Ok(Self {
-            xml: xml.to_string(),
+            xml: scrubbed_xml,
             rotation,
             nodes,
             root: synthetic_root,
@@ -400,18 +418,39 @@ impl UiHierarchy {
     /// long-clickable or scrollable). A purely visual leaf inside a
     /// clickable sheet branch still belongs to a touch-consuming surface;
     /// a standalone decorative overlay does not block taps.
-    fn branch_consumes_touch(&self, node: &UiNode) -> bool {
-        let mut current = Some(node);
+    /// Touch-consumer walk bounded at the lowest common ancestor of the
+    /// candidate and the target (exclusive): shared ancestors legitimately
+    /// contain both branches and are never the occluder, a consumer must be
+    /// enabled, displayed, and contain the target centre, and a hidden leg
+    /// of the exclusive path cannot receive touch at all.
+    fn branch_consumes_touch_above(&self, candidate: &UiNode, target: &UiNode) -> bool {
+        let centre = target.bounds.center();
+        let mut target_ancestors: Vec<usize> = Vec::new();
+        let mut current = Some(target.id);
         for _ in 0..=self.nodes.len() {
-            let Some(candidate) = current else {
-                return false;
-            };
-            if candidate.clickable || candidate.long_clickable || candidate.scrollable {
-                return true;
-            }
-            current = candidate.parent.and_then(|id| self.nodes.get(id));
+            let Some(id) = current else { break };
+            target_ancestors.push(id);
+            current = self.node(id).and_then(|node| node.parent);
         }
-        false
+        let mut found = false;
+        let mut current = Some(candidate);
+        for _ in 0..=self.nodes.len() {
+            let Some(node) = current else { break };
+            if target_ancestors.contains(&node.id) {
+                break;
+            }
+            if node.displayed == Some(false) {
+                return false;
+            }
+            if node.enabled
+                && (node.clickable || node.long_clickable || node.scrollable)
+                && node.bounds.contains(centre.0, centre.1)
+            {
+                found = true;
+            }
+            current = node.parent.and_then(|id| self.nodes.get(id));
+        }
+        found
     }
 
     /// Whether ancestor_id is a strict ancestor of node_id in this
@@ -484,8 +523,8 @@ impl UiHierarchy {
         };
         candidate_position > target_position
             && candidate.covers_center_of(target)
-            && self.branch_consumes_touch(candidate)
-            && !self.is_related_to(candidate.id, target.id)
+            && !self.is_ancestor_or_self_of(candidate.id, target.id)
+            && self.branch_consumes_touch_above(candidate, target)
     }
 
     /// Visible nodes that cover the target tap centre, topmost first.
@@ -523,8 +562,8 @@ impl UiHierarchy {
             .filter(|(_, node)| {
                 node.visible()
                     && node.covers_center_of(target)
-                    && self.branch_consumes_touch(node)
-                    && !self.is_related_to(node.id, target.id)
+                    && !self.is_ancestor_or_self_of(node.id, target.id)
+                    && self.branch_consumes_touch_above(node, target)
             })
             .collect();
         let mut covering: Vec<(usize, &UiNode)> = candidates
@@ -633,6 +672,7 @@ fn add_node(
     parent: Option<usize>,
     depth: usize,
     nodes: &mut Vec<UiNode>,
+    password_secrets: &mut Vec<String>,
 ) -> usize {
     let id = nodes.len();
     let path = match parent {
@@ -640,12 +680,21 @@ fn add_node(
         None => id.to_string(),
     };
     let bounds_raw = xml_node.attribute("bounds").unwrap_or("").to_string();
+    let is_password = bool_attr(xml_node.attribute("password"));
+    let raw_text = non_empty(xml_node.attribute("text"));
+    if is_password && let Some(secret) = &raw_text {
+        password_secrets.push(secret.clone());
+    }
     let node = UiNode {
         id,
         parent,
         children: Vec::new(),
         depth,
-        text: non_empty(xml_node.attribute("text")),
+        text: if is_password {
+            raw_text.as_ref().map(|_| "[password]".to_string())
+        } else {
+            raw_text
+        },
         content_desc: non_empty(xml_node.attribute("content-desc")),
         hint: non_empty(
             xml_node
@@ -664,7 +713,7 @@ fn add_node(
         selected: bool_attr(xml_node.attribute("selected")),
         scrollable: bool_attr(xml_node.attribute("scrollable")),
         checked: bool_attr(xml_node.attribute("checked")),
-        password: bool_attr(xml_node.attribute("password")),
+        password: is_password,
         displayed: xml_node
             .attribute("displayed")
             .and_then(|value| value.parse::<bool>().ok()),
@@ -674,7 +723,7 @@ fn add_node(
     nodes.push(node);
     for child in xml_node.children().filter(|child| child.is_element()) {
         if child.tag_name().name() == "node" {
-            let child_id = add_node(child, Some(id), depth + 1, nodes);
+            let child_id = add_node(child, Some(id), depth + 1, nodes, password_secrets);
             nodes[id].children.push(child_id);
         }
     }

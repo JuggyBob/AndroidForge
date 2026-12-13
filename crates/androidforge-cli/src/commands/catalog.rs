@@ -81,9 +81,11 @@ fn walk(command: &clap::Command, path: Vec<String>, out: &mut Vec<CatalogCommand
         .get_subcommands()
         .filter(|child| !is_internal(child))
         .collect::<Vec<_>>();
-    if children.is_empty() {
-        out.push(leaf(command, path));
-        return;
+    if children.is_empty() || !command.is_subcommand_required_set() {
+        out.push(leaf(command, path.clone()));
+        if children.is_empty() {
+            return;
+        }
     }
     for child in children {
         let mut next = path.clone();
@@ -299,6 +301,15 @@ fn safety(path: &[String]) -> &'static str {
         "ui hide-keyboard",
         "capture record start",
         "capture record stop",
+        "ui flow",
+        "ui pinch",
+        "app open-uri",
+        "devices clipboard set",
+        "devices clock set",
+        "devices network airplane",
+        "devices network speed",
+        "devices network delay",
+        "devices sensors",
         // Launches the target package by design. Adds no physical mutation flag:
         // the existing scoped app-control consent rules still apply.
         "capture launch",
@@ -357,6 +368,14 @@ fn safety(path: &[String]) -> &'static str {
         "ui settle",
         "ui focused",
         "ui audit",
+        "ui screenshot",
+        "devices clock show",
+        "devices network status",
+        "devices clipboard get",
+        "diagnostics logcat peek",
+        "diagnostics logcat poll",
+        "diagnostics logcat capture-poll",
+        "app state-dump",
         "capture screenshot",
         "capture frame",
         "capture assert-color",

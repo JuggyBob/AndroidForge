@@ -873,20 +873,46 @@ pub struct FramestatsSummary {
 }
 pub fn parse_framestats(text: &str) -> FramestatsSummary {
     let mut durations_ms: Vec<f64> = Vec::new();
+    // Column positions differ between Android generations, so resolve them
+    // from the CSV header row when present; fall back to per-dialect
+    // defaults keyed by row width when a dump omits the header.
+    let mut intended_idx: Option<usize> = None;
+    let mut completed_idx: Option<usize> = None;
     for line in text.lines() {
         let cols: Vec<&str> = line.trim().split(',').collect();
-        if cols.len() < 15 {
-            continue;
+        if let Some(pos) = cols.iter().position(|name| name.trim() == "IntendedVsync") {
+            intended_idx = Some(pos);
         }
-        let intended: i64 = match cols[2].trim().parse() {
+        if let Some(pos) = cols.iter().position(|name| name.trim() == "FrameCompleted") {
+            completed_idx = Some(pos);
+        }
+        if intended_idx.is_some() && completed_idx.is_some() {
+            break;
+        }
+    }
+    for line in text.lines() {
+        let cols: Vec<&str> = line.trim().split(',').collect();
+        let (intended_col, completed_col) = match (intended_idx, completed_idx) {
+            (Some(i), Some(c)) => (i, c),
+            _ if cols.len() >= 17 => (2, 16),
+            _ if cols.len() >= 14 => (1, 13),
+            _ => continue,
+        };
+        let Some(intended_raw) = cols.get(intended_col) else {
+            continue;
+        };
+        let Some(completed_raw) = cols.get(completed_col) else {
+            continue;
+        };
+        let intended: i64 = match intended_raw.trim().parse() {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let completed: i64 = match cols[14].trim().parse() {
+        let completed: i64 = match completed_raw.trim().parse() {
             Ok(v) => v,
             Err(_) => continue,
         };
-        if intended <= 0 || completed <= intended {
+        if intended <= 0 || completed <= intended || completed == i64::MAX {
             continue;
         }
         durations_ms.push((completed - intended) as f64 / 1_000_000.0);

@@ -251,12 +251,32 @@ pub fn drain_recorded_commands() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn record_command(spec: &CommandSpec, command_line: &str) {
+pub fn record_spawned_command(program: &str, args: &[String]) {
     if !RECORD_COMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    // Never echo pairing codes or other one-time secrets into envelopes.
-    if spec.args.first().is_some_and(|arg| arg == "pair") {
+    let line = display_command(program, &pairing_redacted_args(args));
+    if let Ok(mut commands) = RECORDED_COMMANDS.lock()
+        && commands.len() < 200
+    {
+        commands.push(line.chars().take(500).collect());
+    }
+}
+
+fn pairing_redacted_args(args: &[String]) -> Vec<String> {
+    let mut redacted = args.to_vec();
+    if let Some(index) = redacted.iter().position(|arg| arg == "pair") {
+        // Pairing argv is pair HOST:PORT CODE; the one-time code is the
+        // token two slots after pair regardless of any leading -s serial.
+        if let Some(code) = redacted.get_mut(index + 2) {
+            *code = "[REDACTED]".to_string();
+        }
+    }
+    redacted
+}
+
+fn record_command(_spec: &CommandSpec, command_line: &str) {
+    if !RECORD_COMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if let Ok(mut commands) = RECORDED_COMMANDS.lock()
@@ -283,7 +303,7 @@ impl Runner {
     pub async fn run(&self, spec: CommandSpec) -> ProcessResult<CommandOutput> {
         let trace = self.trace || spec.trace;
         let started = Instant::now();
-        let command_line = display_command(&spec.program, &spec.args);
+        let command_line = display_command(&spec.program, &pairing_redacted_args(&spec.args));
         record_command(&spec, &command_line);
 
         if trace {
@@ -373,7 +393,7 @@ impl Runner {
             Err(_) => {
                 timed_out = true;
                 if pid != 0 {
-                    kill_tree(pid);
+                    let _ = tokio::task::spawn_blocking(move || kill_tree(pid)).await;
                 }
                 let _ = child.start_kill();
                 match tokio::time::timeout(READER_GRACE, child.wait()).await {
@@ -480,8 +500,10 @@ async fn join_reader(
     capture: &std::sync::Arc<std::sync::Mutex<StreamCapture>>,
     max: usize,
 ) -> (Vec<u8>, bool) {
-    if let Some(task) = task {
-        let _ = tokio::time::timeout(READER_GRACE, task).await;
+    if let Some(mut task) = task
+        && tokio::time::timeout(READER_GRACE, &mut task).await.is_err()
+    {
+        task.abort();
     }
     StreamCapture::snapshot(capture, max)
 }

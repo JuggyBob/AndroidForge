@@ -990,8 +990,9 @@ pub fn analyze_flaky(runs: &[RunReport], min_runs: usize) -> FlakyReport {
             .iter()
             .filter(|observation| observation.step_status == StepStatus::Skipped)
             .count();
-        let sufficient_evidence = executions >= min_runs;
-        let classification = if !sufficient_evidence {
+        let effective_executions = successes + failures;
+        let sufficient_evidence = effective_executions >= min_runs;
+        let classification = if !sufficient_evidence || effective_executions == 0 {
             "insufficient_evidence"
         } else if failures == 0 {
             "stable_success"

@@ -385,6 +385,17 @@ async fn start(ctx: &CliContext, args: &SessionStartArgs) -> Result<CommandSucce
     if args.reuse
         && let Some((serial, port)) = find_running_avd(ctx, &args.avd).await?
     {
+        if let Some(wanted) = args.port
+            && Some(wanted) != Some(port)
+        {
+            return Err(ForgeError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "--port {wanted} does not match the running emulator console port {port} for AVD {}",
+                    args.avd
+                ),
+            ));
+        }
         let mut session = Session::new(
             owner,
             SessionKind::Attached,
@@ -394,7 +405,12 @@ async fn start(ctx: &CliContext, args: &SessionStartArgs) -> Result<CommandSucce
             true,
         );
         session.create(&ctx.paths)?;
-        session.bind_project(&ctx.paths, &ctx.paths.project_root.to_string_lossy())?;
+        if let Err(error) =
+            session.bind_project(&ctx.paths, &ctx.paths.project_root.to_string_lossy())
+        {
+            let _ = session.mark_failed(&ctx.paths, error.message());
+            return Err(error.session(session.id.clone()));
+        }
         if let Err(error) = session.acquire_device(&ctx.paths, &serial) {
             let _ = session.mark_failed(&ctx.paths, error.message());
             return Err(error.session(session.id.clone()));
@@ -410,10 +426,28 @@ async fn start(ctx: &CliContext, args: &SessionStartArgs) -> Result<CommandSucce
             let _ = session.mark_failed(&ctx.paths, error.message());
             return Err(error.session(session.id.clone()));
         }
-        let device = adb.inspect(&serial).await?;
-        let warnings =
-            prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await?;
-        session.mark_ready(&ctx.paths)?;
+        let device = match adb.inspect(&serial).await {
+            Ok(device) => device,
+            Err(error) => {
+                let _ = session.mark_failed(&ctx.paths, error.message());
+                return Err(error.session(session.id.clone()));
+            }
+        };
+        let mut warnings =
+            match prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await {
+                Ok(warnings) => warnings,
+                Err(error) => {
+                    let _ = session.mark_failed(&ctx.paths, error.message());
+                    return Err(error.session(session.id.clone()));
+                }
+            };
+        if !args.snapshot_save {
+            warnings.push("snapshot-save cannot be applied to a warm emulator; its launch flags are unknown and recent app data may be lost on an unclean exit".to_string());
+        }
+        if let Err(error) = session.mark_ready(&ctx.paths) {
+            let _ = session.mark_failed(&ctx.paths, error.message());
+            return Err(error.session(session.id.clone()));
+        }
         return session_success(
             "session.start",
             &session,
@@ -441,7 +475,11 @@ async fn start(ctx: &CliContext, args: &SessionStartArgs) -> Result<CommandSucce
     );
     session.snapshot_save = args.snapshot_save;
     session.create(&ctx.paths)?;
-    session.bind_project(&ctx.paths, &ctx.paths.project_root.to_string_lossy())?;
+    if let Err(error) = session.bind_project(&ctx.paths, &ctx.paths.project_root.to_string_lossy())
+    {
+        let _ = session.mark_failed(&ctx.paths, error.message());
+        return Err(error.session(session.id.clone()));
+    }
     if let Err(error) = session.acquire_device(&ctx.paths, &serial) {
         let _ = session.mark_failed(&ctx.paths, error.message());
         return Err(error.session(session.id.clone()));
@@ -473,10 +511,20 @@ async fn start(ctx: &CliContext, args: &SessionStartArgs) -> Result<CommandSucce
     session.emulator_args = started.args.clone();
     session.emulator_log_path = Some(started.log_path.clone());
     session.emulator_stderr_log_path = Some(started.stderr_log_path.clone());
-    session.mark_ready(&ctx.paths)?;
+    if let Err(error) = session.mark_ready(&ctx.paths) {
+        let _ = manager.stop(&serial, Some(started.pid)).await;
+        let _ = session.mark_failed(&ctx.paths, error.message());
+        return Err(error.session(session.id.clone()));
+    }
     let device = started.device.clone();
     let mut warnings =
-        prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await?;
+        match prepare_session(ctx, &mut session, &device, args.prepare, args.no_wake).await {
+            Ok(warnings) => warnings,
+            Err(error) => vec![format!(
+                "device preparation failed (emulator is running and usable): {}",
+                error.message()
+            )],
+        };
     if !args.snapshot_save {
         warnings.push("snapshot-save is off: userdata survives a graceful stop, but an unclean emulator exit may lose recent app data and the next start may find the AVD reset to its last consistent state".to_string());
     }
@@ -1310,7 +1358,7 @@ async fn inspect(ctx: &CliContext, detailed: bool) -> Result<CommandSuccess> {
     let emulator_dead = session
         .emulator_pid
         .is_some_and(|pid| !androidforge_process::process_exists(pid));
-    let (emulator_log_tail, emulator_stderr_tail) = if detailed && emulator_dead {
+    let (emulator_log_tail, emulator_stderr_tail) = if emulator_dead {
         androidforge_emulator::emulator_log_tails(
             session
                 .emulator_log_path
@@ -1348,7 +1396,7 @@ async fn inspect(ctx: &CliContext, detailed: bool) -> Result<CommandSuccess> {
         );
         object.insert(
             "emulator_process_dead".to_string(),
-            Value::from(detailed && emulator_dead),
+            Value::from(emulator_dead),
         );
         object.insert(
             "heartbeat_age_seconds".to_string(),
@@ -1445,8 +1493,9 @@ async fn refresh_live_build(ctx: &CliContext, session: &mut Session, serial: &st
             }
         }
         None => {
-            build.installed_apk_path = None;
-            build.installed_apk_sha256 = None;
+            // Preserve the cached installed identity: a transient absence
+            // (device briefly unreachable mid-refresh) must not erase it.
+            // Only the verified flag drops.
             build.verified = false;
             let note = format!("package {package} is not currently installed on {serial}");
             if !build.notes.contains(&note) {
@@ -1454,8 +1503,10 @@ async fn refresh_live_build(ctx: &CliContext, session: &mut Session, serial: &st
             }
         }
     }
-    session.build = Some(build);
-    session.save(&ctx.paths)?;
+    session.build = Some(build.clone());
+    // Persist through the locked record_build helper instead of a
+    // whole-struct save of this (possibly stale) in-memory session.
+    androidforge_core::session::record_build(&ctx.paths, &session.id, build)?;
     Ok(true)
 }
 
@@ -1689,6 +1740,25 @@ async fn restore_prepared(ctx: &CliContext, session: &mut Session) -> Vec<String
 }
 
 async fn gc(ctx: &CliContext, args: &SessionGcArgs) -> Result<CommandSuccess> {
+    // Validate --forget-terminal BEFORE reclaim/stop mutate anything: the
+    // caller must not see an error after emulators were already stopped.
+    if args.forget_terminal {
+        let owner = args.owner.clone().or_else(|| {
+            std::env::var("ANDROIDFORGE_OWNER")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        });
+        if owner.is_none() && !args.force {
+            return Err(ForgeError::new(
+                ErrorCode::InvalidArgument,
+                "session gc --forget-terminal requires --owner <OWNER> or --force",
+            )
+            .with_suggestion(
+                "Pass the recorded owner, or use --force to forget another owner's tombstones.",
+            )
+            .with_suggestion("Use --dry-run to preview which sessions would be cleaned."));
+        }
+    }
     let before = list_sessions(&ctx.paths)?;
     let report = gc_sessions(&ctx.paths, args.reclaim, args.stop, ctx.dry_run)?;
     let mut warnings = Vec::new();
@@ -1697,7 +1767,18 @@ async fn gc(ctx: &CliContext, args: &SessionGcArgs) -> Result<CommandSuccess> {
             let Some(entry) = before.iter().find(|entry| &entry.id == id) else {
                 continue;
             };
-            if let Some(pid) = entry.emulator_pid
+            // Re-verify immediately before the serial kill: the snapshot is
+            // pre-GC, and a newly claimed emulator must never be stopped.
+            let still_abandoned = androidforge_core::session::Session::load(&ctx.paths, id)
+                .is_ok_and(|session| session.state == SessionState::Abandoned);
+            let serial_still_claimable = entry.serial.as_ref().is_some_and(|serial| {
+                androidforge_core::session::owner_of_serial(&ctx.paths, serial)
+                    .map(|owner| owner.is_none_or(|owner| owner.id == *id))
+                    .unwrap_or(false)
+            });
+            if still_abandoned
+                && serial_still_claimable
+                && let Some(pid) = entry.emulator_pid
                 && androidforge_process::process_exists(pid)
                 && let Ok(manager) = ctx.emulator_manager()
                 && let Some(serial) = &entry.serial

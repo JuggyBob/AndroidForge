@@ -122,29 +122,28 @@ fn reference_rects(hierarchy: &UiHierarchy, label: Option<&str>) -> Result<Vec<(
     let Some(label) = label else {
         return Ok(Vec::new());
     };
-    let mut matches = hierarchy
+    let matches = hierarchy
         .nodes
         .iter()
         .filter(|node| node.visible() && label_matches(node, label))
         .map(|node| (node.id, node.bounds))
         .collect::<Vec<_>>();
-    if matches.is_empty() {
-        matches = hierarchy
-            .nodes
+    // Exact matches only: a substring fallback can silently bind the
+    // relation to an unrelated container ("Form" -> "Platform settings").
+    if matches.len() > 1 {
+        let distinct: Vec<String> = matches
             .iter()
-            .filter(|node| {
-                node.visible()
-                    && (node
-                        .text
-                        .as_deref()
-                        .is_some_and(|text| text.contains(label))
-                        || node
-                            .content_desc
-                            .as_deref()
-                            .is_some_and(|text| text.contains(label)))
-            })
-            .map(|node| (node.id, node.bounds))
+            .map(|(_, rect)| format!("{},{}-{},{}", rect.left, rect.top, rect.right, rect.bottom))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect();
+        if distinct.len() > 1 {
+            return Err(ForgeError::new(
+                ErrorCode::SelectorAmbiguous,
+                format!("reference selector {label:?} is ambiguous: {} visible nodes match with different bounds", matches.len()),
+            )
+            .with_suggestion("Disambiguate the reference with --resource-id or pick a unique label."));
+        }
     }
     if matches.is_empty() {
         return Err(ForgeError::new(
@@ -196,6 +195,28 @@ impl Selector {
         }
         if let Some(region) = &self.region {
             parse_region(region)?;
+        }
+        let empty_string_condition = [
+            self.text.as_deref(),
+            self.text_contains.as_deref(),
+            self.content_desc.as_deref(),
+            self.content_desc_contains.as_deref(),
+            self.resource_id.as_deref(),
+            self.class.as_deref(),
+            self.role.as_deref(),
+            self.within.as_deref(),
+            self.above.as_deref(),
+            self.below.as_deref(),
+            self.left_of.as_deref(),
+            self.right_of.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value.trim().is_empty());
+        if empty_string_condition {
+            return Err(ForgeError::invalid_argument(
+                "selector string conditions must not be empty or whitespace-only",
+            ));
         }
         Ok(())
     }
@@ -260,8 +281,11 @@ impl Selector {
             let matched = node
                 .text
                 .as_deref()
-                .or(node.content_desc.as_deref())
-                .is_some_and(|text| regex.is_match(text));
+                .is_some_and(|text| regex.is_match(text))
+                || node
+                    .content_desc
+                    .as_deref()
+                    .is_some_and(|text| regex.is_match(text));
             if !matched {
                 return false;
             }
@@ -862,12 +886,15 @@ mod tests {
         };
         assert_eq!(find(&hierarchy, &above).unwrap().len(), 1);
 
+        // Relational references fail closed when the reference label is
+        // ambiguous (two distinct "Save" buttons): never bind to any-match.
         let below = Selector {
             resource_id: Some("com.example:id/save2".to_string()),
             below: Some("Save".to_string()),
             ..Selector::default()
         };
-        assert_eq!(find(&hierarchy, &below).unwrap().len(), 1);
+        let ambiguity = find(&hierarchy, &below).unwrap_err();
+        assert_eq!(ambiguity.code(), ErrorCode::SelectorAmbiguous);
     }
 
     #[test]

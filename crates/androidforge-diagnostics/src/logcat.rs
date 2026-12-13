@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use androidforge_adb::AdbClient;
 use androidforge_core::error::{ErrorCode, ForgeError, Result};
 use androidforge_core::paths::ForgePaths;
+use androidforge_core::redact::Redactor;
 use androidforge_core::run::RunContext;
 use androidforge_core::util::{
     ensure_dir, now_rfc3339, read_json, short_id, tail_lines, write_atomic, write_json_atomic,
@@ -175,8 +176,14 @@ pub async fn collect_logcat_tail(
     lines: Option<usize>,
     max_bytes: Option<usize>,
 ) -> Result<LogcatResult> {
-    let lines = lines.unwrap_or(DEFAULT_TAIL_LINES).max(1);
+    let lines = lines.unwrap_or(DEFAULT_TAIL_LINES).clamp(1, 20_000);
     let max_bytes = max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+    // Capture the pid BEFORE the dump: after a crash the process is gone
+    // (or restarted under a new pid) and its lines would be filtered out.
+    let (pids_before, pidof_before_ok) = match package {
+        Some(package) => pidof_pids(adb, serial, package).await,
+        None => (Vec::new(), true),
+    };
     let output = adb
         .shell_args(
             serial,
@@ -189,7 +196,7 @@ pub async fn collect_logcat_tail(
                 lines.to_string(),
             ],
             Some(Duration::from_secs(45)),
-            Some(max_bytes + 1),
+            Some(max_bytes.saturating_add(1)),
         )
         .await?;
     let raw = output.stdout_text();
@@ -200,22 +207,15 @@ pub async fn collect_logcat_tail(
         ));
     }
     let pids = if let Some(package) = package {
-        adb.shell_args(
-            serial,
-            &["pidof".to_string(), package.to_string()],
-            Some(Duration::from_secs(8)),
-            None,
+        let (pids_after, pidof_after_ok) = pidof_pids(adb, serial, package).await;
+        if !pidof_before_ok || !pidof_after_ok {
+            notes
+                .push("PID lookup failed for the package; filtering may be incomplete".to_string());
+        }
+        union_pids(
+            union_pids(pids_before, &pids_after),
+            &harvest_crashed_pids(&raw, package),
         )
-        .await
-        .ok()
-        .map(|output| {
-            output
-                .stdout_text()
-                .split_whitespace()
-                .filter_map(|value| value.parse::<u32>().ok())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -278,35 +278,37 @@ pub async fn collect_logcat_peek(
         "-t".to_string(),
     ];
     match since.filter(|value| !value.trim().is_empty()) {
-        Some(since) => args.push(since.trim().to_string()),
+        // -T <time> bounds by time; keep -t <count> as well (logcat applies
+        // both) so the window stays bounded by the requested line count.
+        Some(since) => {
+            args.push("-T".to_string());
+            args.push(since.trim().to_string());
+            args.push("-t".to_string());
+            args.push(requested.to_string());
+        }
         None => args.push(requested.to_string()),
     }
+    let (pids_before, pidof_before_ok) = match package {
+        Some(package) => pidof_pids(adb, serial, package).await,
+        None => (Vec::new(), true),
+    };
     let output = adb
         .shell_args(
             serial,
             &args,
             Some(Duration::from_secs(20)),
-            Some(max_bytes + 1),
+            Some(max_bytes.saturating_add(1)),
         )
         .await?;
     let raw = output.stdout_text();
+    let mut pidof_lookup_ok = pidof_before_ok;
     let pids = if let Some(package) = package {
-        adb.shell_args(
-            serial,
-            &["pidof".to_string(), package.to_string()],
-            Some(Duration::from_secs(5)),
-            None,
+        let (pids_after, after_ok) = pidof_pids(adb, serial, package).await;
+        pidof_lookup_ok = pidof_before_ok && after_ok;
+        union_pids(
+            union_pids(pids_before, &pids_after),
+            &harvest_crashed_pids(&raw, package),
         )
-        .await
-        .ok()
-        .map(|output| {
-            output
-                .stdout_text()
-                .split_whitespace()
-                .filter_map(|value| value.parse::<u32>().ok())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -315,7 +317,15 @@ pub async fn collect_logcat_peek(
     } else {
         raw.clone()
     };
-    let min_priority = min_level.and_then(parse_priority).unwrap_or(0);
+    let min_priority = match min_level {
+        Some(level) => parse_priority(level).ok_or_else(|| {
+            ForgeError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid logcat level '{level}' (expected V, D, I, W, E, F or A)"),
+            )
+        })?,
+        None => 0,
+    };
     let mut selected = Vec::new();
     for line in filtered.lines() {
         if min_priority > 0 {
@@ -340,7 +350,9 @@ pub async fn collect_logcat_peek(
             "logcat output was capped at approximately {max_bytes} bytes"
         ));
     }
-    if pids.is_empty() && package.is_some() {
+    if !pidof_lookup_ok {
+        notes.push("PID lookup failed for the package; filtering may be incomplete".to_string());
+    } else if pids.is_empty() && package.is_some() {
         notes.push(
             "the package process was not running; package filtering may be incomplete".to_string(),
         );
@@ -363,7 +375,7 @@ fn parse_priority(value: &str) -> Option<u8> {
         "i" | "info" => Some(2),
         "w" | "warn" | "warning" => Some(3),
         "e" | "error" => Some(4),
-        "f" | "fatal" | "assert" => Some(5),
+        "f" | "fatal" | "assert" | "a" => Some(5),
         _ => None,
     }
 }
@@ -396,6 +408,68 @@ pub fn logcat_line_matches_package(
     line.contains(package)
         || line.starts_with("--------- beginning of")
         || pid.is_some_and(|pid| pids.contains(&pid))
+}
+
+async fn pidof_pids(adb: &AdbClient, serial: &str, package: &str) -> (Vec<u32>, bool) {
+    // shell_args_unchecked distinguishes "not running" (pidof exit 1,
+    // empty output, Ok) from transport failure (Err).
+    match adb
+        .shell_args_unchecked(
+            serial,
+            &["pidof".to_string(), package.to_string()],
+            Some(Duration::from_secs(8)),
+            None,
+        )
+        .await
+    {
+        Ok(output) => (
+            output
+                .stdout_text()
+                .split_whitespace()
+                .filter_map(|value| value.parse::<u32>().ok())
+                .collect(),
+            true,
+        ),
+        Err(_) => (Vec::new(), false),
+    }
+}
+
+fn threadtime_pid(line: &str) -> Option<u32> {
+    // threadtime: MM-DD HH:MM:SS.mmm PID TID LEVEL/TAG: message
+    line.split_whitespace().nth(2)?.parse().ok()
+}
+
+fn harvest_crashed_pids(raw: &str, package: &str) -> Vec<u32> {
+    let mut pids: Vec<u32> = Vec::new();
+    let mut in_fatal = false;
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        let is_header = lower.contains("fatal exception")
+            || line.contains(&format!(">>> {package} <<<"))
+            || (line.contains("Process:") && (line.contains(package) || in_fatal));
+        if lower.contains("fatal exception") {
+            in_fatal = true;
+        }
+        if (is_header || in_fatal)
+            && let Some(pid) = threadtime_pid(line)
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+        if in_fatal && line.trim().is_empty() {
+            in_fatal = false;
+        }
+    }
+    pids
+}
+
+fn union_pids(mut base: Vec<u32>, extra: &[u32]) -> Vec<u32> {
+    for pid in extra {
+        if !base.contains(pid) {
+            base.push(*pid);
+        }
+    }
+    base
 }
 
 pub fn filter_logcat(raw: &str, package: &str, pids: &[u32]) -> String {
@@ -464,7 +538,45 @@ pub async fn detect_crashes(adb: &AdbClient, serial: &str, package: &str) -> Res
             .with_suggestion("The device may have disconnected; an empty crash report must not be treated as no crashes.")
             .device(serial.to_string()));
     }
-    Ok(parse_crashes(package, &events_output, &main_output))
+    let (crash_output, crash_read_ok) = match adb
+        .shell_args(
+            serial,
+            &[
+                "logcat".to_string(),
+                "-b".to_string(),
+                "crash".to_string(),
+                "-d".to_string(),
+                "-v".to_string(),
+                "threadtime".to_string(),
+                "-t".to_string(),
+                "1000".to_string(),
+            ],
+            Some(Duration::from_secs(20)),
+            Some(8 * 1024 * 1024),
+        )
+        .await
+    {
+        Ok(output) => (output.stdout_text(), true),
+        Err(_) => (String::new(), false),
+    };
+    let combined_main = if crash_output.is_empty() {
+        main_output
+    } else {
+        format!("{main_output}\n{crash_output}")
+    };
+    let mut report = parse_crashes(package, &events_output, &combined_main);
+    if read_failures == 1 {
+        report.notes.push(
+            "partial read: one logcat buffer (events or main) could not be read; this report may be incomplete and must not be read as 'no crashes'"
+                .to_string(),
+        );
+    }
+    if !crash_read_ok {
+        report.notes.push(
+            "the crash buffer could not be read; native crash evidence may be missing".to_string(),
+        );
+    }
+    Ok(report)
 }
 
 fn parse_crashes(package: &str, events: &str, main: &str) -> CrashReport {
@@ -635,10 +747,49 @@ impl LogcatStream {
             return Ok(None);
         }
         match read_json(&path) {
-            Ok(state) => Ok(Some(state)),
-            Err(_) => {
-                let _ = std::fs::remove_file(path);
-                Ok(None)
+            Ok(state) => {
+                let state: LogcatCapture = state;
+                if state.schema_version != 1 {
+                    let quarantine = path.with_extension(format!("corrupt-{}", short_id()));
+                    let _ = std::fs::rename(&path, &quarantine);
+                    return Err(ForgeError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "logcat capture state in {} uses unsupported schema {}; quarantined to {}",
+                            path.display(),
+                            state.schema_version,
+                            quarantine.display()
+                        ),
+                    )
+                    .with_suggestion("Inspect the quarantined state, then start a new capture."));
+                }
+                Ok(Some(state))
+            }
+            Err(error) => {
+                // Quarantine instead of deleting: a live capture may lose
+                // its PID record, and a transient read error must not be
+                // reported to callers as "no active capture".
+                let quarantine = path.with_extension(format!("corrupt-{}", short_id()));
+                match std::fs::rename(&path, &quarantine) {
+                    Ok(()) => Err(ForgeError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "logcat capture state in {} is corrupt ({error}); quarantined to {}",
+                            path.display(),
+                            quarantine.display()
+                        ),
+                    )
+                    .with_suggestion(
+                        "The capture process may still be streaming; inspect the quarantined state and stop its pid manually if needed, then start a new capture.",
+                    )),
+                    Err(_) => Err(ForgeError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "logcat capture state in {} could not be read ({error}) and could not be quarantined",
+                            path.display()
+                        ),
+                    )),
+                }
             }
         }
     }
@@ -671,6 +822,23 @@ impl LogcatStream {
         let stderr_path = run.dir.join(&stderr_relative);
         if let Some(parent) = raw_path.parent() {
             ensure_dir(parent)?;
+        }
+        // Pre-create the raw/stderr files so a spawn fallback cannot
+        // silently stream nowhere.
+        for precreate in [&raw_path, &stderr_path] {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(precreate)
+                .map_err(|error| {
+                    ForgeError::new(
+                        ErrorCode::Internal,
+                        format!(
+                            "could not create logcat capture file {}: {error}",
+                            precreate.display()
+                        ),
+                    )
+                })?;
         }
         let max_seconds = max_seconds.max(1);
         let max_bytes = max_bytes.max(64 * 1024);
@@ -733,7 +901,11 @@ impl LogcatStream {
         if let Some(parent) = self.state_path(session_id).parent() {
             ensure_dir(parent)?;
         }
-        write_json_atomic(&self.state_path(session_id), &state)?;
+        if let Err(error) = write_json_atomic(&self.state_path(session_id), &state) {
+            // Never orphan the detached writer: kill it before reporting.
+            let _ = kill_tree_verified(child.pid, &["adb"]);
+            return Err(error);
+        }
         Ok(state)
     }
 
@@ -750,12 +922,28 @@ impl LogcatStream {
         let local_path = PathBuf::from(&state.run_dir).join(&state.raw_relative_path);
         let local_size_bytes = std::fs::metadata(&local_path).ok().map(|meta| meta.len());
         let mut state = state;
-        if !process_alive
-            && state.status == "capturing"
-            && local_size_bytes.is_some_and(|size| size >= state.max_bytes)
-        {
-            state.status = "completed".to_string();
-            state.completed_reason = Some("max_bytes".to_string());
+        let age_ms_pre = DateTime::parse_from_rfc3339(&state.started_at)
+            .map(|started| {
+                Utc::now()
+                    .signed_duration_since(started.with_timezone(&Utc))
+                    .num_milliseconds()
+                    .max(0) as u64
+            })
+            .unwrap_or(0);
+        let mut transitioned = false;
+        if !process_alive && state.status == "capturing" {
+            if local_size_bytes.is_some_and(|size| size >= state.max_bytes) {
+                state.status = "completed".to_string();
+                state.completed_reason = Some("max_bytes".to_string());
+                transitioned = true;
+            } else if age_ms_pre >= state.max_seconds.saturating_mul(1000) {
+                state.status = "completed".to_string();
+                state.completed_reason = Some("timeout".to_string());
+                transitioned = true;
+            }
+        }
+        if transitioned {
+            let _ = write_json_atomic(&self.state_path(session_id), &state);
         }
         let age_ms = DateTime::parse_from_rfc3339(&state.started_at)
             .map(|started| {
@@ -774,6 +962,18 @@ impl LogcatStream {
     }
 
     pub async fn stop(&self, session_id: &str, run: &mut RunContext) -> Result<LogcatStopResult> {
+        self.stop_with_redactor(session_id, run, None).await
+    }
+
+    /// Stop with an additional redactor (e.g. CLI --redact-patterns
+    /// sidecar) applied to ALL artifacts, including the crash buffer
+    /// fetched here after the CLI has touched the raw file.
+    pub async fn stop_with_redactor(
+        &self,
+        session_id: &str,
+        run: &mut RunContext,
+        extra_redactor: Option<Redactor>,
+    ) -> Result<LogcatStopResult> {
         let Some(state) = self.load(session_id)? else {
             return Err(ForgeError::new(
                 ErrorCode::InvalidArgument,
@@ -794,46 +994,61 @@ impl LogcatStream {
         }
         let started = Instant::now();
         if state.status == "capturing" {
-            let _ = kill_tree_verified(state.local_pid, &["adb"]);
+            let killed = kill_tree_verified(state.local_pid, &["adb"]);
             while process_exists(state.local_pid) && started.elapsed() < Duration::from_secs(8) {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
+            if process_exists(state.local_pid) {
+                // Never rewrite the raw file under a live writer.
+                return Err(ForgeError::new(
+                    ErrorCode::CommandFailed,
+                    format!(
+                        "logcat capture process {} is still alive (verified kill returned {killed}); refusing to stop against a live writer",
+                        state.local_pid
+                    ),
+                )
+                .with_suggestion("Retry 'diagnostics logcat stop', or terminate that adb process manually.")
+                .session(session_id.to_string())
+                .device(state.serial.clone()));
+            }
         }
         let raw_path = PathBuf::from(&state.run_dir).join(&state.raw_relative_path);
-        let raw = std::fs::read(&raw_path).map_err(|error| {
-            ForgeError::new(
-                ErrorCode::FileNotFound,
-                format!(
-                    "logcat capture file {} is missing: {error}",
-                    raw_path.display()
-                ),
-            )
-        })?;
+        let raw = match std::fs::read(&raw_path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Discard the wedged capture instead of failing forever:
+                // clear the state so a new capture can start.
+                let _ = std::fs::remove_file(self.state_path(session_id));
+                return Err(ForgeError::new(
+                    ErrorCode::FileNotFound,
+                    format!(
+                        "logcat capture file {} is missing ({error}); capture discarded and its state cleared",
+                        raw_path.display()
+                    ),
+                )
+                .with_suggestion("Start a new capture with 'diagnostics logcat start'.")
+                .session(session_id.to_string()));
+            }
+            Err(error) => {
+                return Err(ForgeError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "could not read logcat capture file {}: {error}",
+                        raw_path.display()
+                    ),
+                ));
+            }
+        };
         let raw_text = String::from_utf8_lossy(&raw);
         let hit_cap = raw.len() as u64 >= state.max_bytes;
-        let redacted_raw = run.redactor().redact(&raw_text);
+        let active_redactor = extra_redactor.unwrap_or_else(|| run.redactor().clone());
+        let redacted_raw = active_redactor.redact(&raw_text);
         write_atomic(&raw_path, redacted_raw.as_bytes())?;
         let raw_artifact =
             run.register_artifact(&raw_path, "logcat_raw", Some("Raw logcat capture"))?;
         let filtered = if let Some(package) = &state.package {
-            let pids = self
-                .adb
-                .shell_args(
-                    &state.serial,
-                    &["pidof".to_string(), package.clone()],
-                    Some(Duration::from_secs(8)),
-                    None,
-                )
-                .await
-                .ok()
-                .map(|output| {
-                    output
-                        .stdout_text()
-                        .split_whitespace()
-                        .filter_map(|value| value.parse::<u32>().ok())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let (pids_now, _) = pidof_pids(&self.adb, &state.serial, package).await;
+            let pids = union_pids(pids_now, &harvest_crashed_pids(&redacted_raw, package));
             filter_logcat(&redacted_raw, package, &pids)
         } else {
             redacted_raw.clone()
@@ -869,22 +1084,35 @@ impl LogcatStream {
         let crash_artifact = if crash.trim().is_empty() {
             None
         } else {
+            let redacted_crash = active_redactor.redact(&crash);
             Some(
                 run.write_text_artifact(
                     "logs/crash-buffer.txt",
                     "crash_buffer",
                     Some("Android crash logcat buffer at capture stop"),
-                    &crash,
+                    &redacted_crash,
                 )?
                 .path,
             )
         };
-        let _ = std::fs::remove_file(self.state_path(session_id));
+        match std::fs::remove_file(self.state_path(session_id)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ForgeError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "logcat capture stopped but its state file could not be removed: {error}"
+                    ),
+                )
+                .with_suggestion("Remove the state file manually, then start a new capture."));
+            }
+        }
         Ok(LogcatStopResult {
             raw_artifact: raw_artifact.path,
             filtered_artifact: filtered_artifact.path,
             crash_artifact,
-            raw_bytes: raw.len() as u64,
+            raw_bytes: redacted_raw.len() as u64,
             filtered_bytes: filtered.len() as u64,
             duration_ms: started.elapsed().as_millis() as u64,
             notes: {

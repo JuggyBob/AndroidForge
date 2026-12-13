@@ -129,6 +129,7 @@ pub fn spawn_detached(spec: &DetachedSpec) -> Result<DetachedChild, ProcessError
         program: spec.program.clone(),
         source,
     })?;
+    crate::runner::record_spawned_command(&spec.program, &spec.args);
     let pid = child.id();
     // Dropping a std::process::Child deliberately does not wait or terminate it.
     drop(child);

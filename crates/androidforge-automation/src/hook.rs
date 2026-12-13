@@ -109,17 +109,24 @@ pub async fn run_hook(
     let mut artifacts = Vec::new();
     let mut notes = Vec::new();
     let verification_before = if let Some(verify) = &hook.verify {
-        match verification_once(config, adb, session, run, verify, trace).await {
+        match verification_snapshot(config, adb, session, run, verify, trace, false).await {
             Ok(snapshot) => Some(snapshot),
             Err(error) if verify.must_change => {
                 run.finish_step_failure(step, &error, artifacts.clone())?;
                 return Err(error);
             }
-            Err(_) => None,
+            Err(error) => {
+                notes.push(format!(
+                    "baseline verification snapshot was unavailable: {}",
+                    error.message()
+                ));
+                None
+            }
         }
     } else {
         None
     };
+    let mut hook_output_failed = false;
     let (command_display, output_text, exit_code) = match hook.kind {
         HookKind::Broadcast => {
             let mut args = Vec::new();
@@ -249,11 +256,14 @@ pub async fn run_hook(
                 "-w".to_string(),
                 "-r".to_string(),
             ];
-            for (key, value) in &hook.extras {
-                args.push("-e".to_string());
-                args.push(key.clone());
-                args.push(expand_env_refs(value)?);
-            }
+            let expanded_extras: Vec<(String, String)> = hook
+                .extras
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), expand_env_refs(value)?)))
+                .collect::<Result<Vec<_>>>()?;
+            args.extend(crate::instrumentation::instrumentation_extras_args(
+                &expanded_extras,
+            ));
             args.push(component.clone());
             let command = format!("am instrument -w -r {}", component);
             let output = adb
@@ -263,6 +273,21 @@ pub async fn run_hook(
                 Ok(output) => {
                     let text = output.combined_text();
                     artifacts.push(write_output(run, name, "instrumentation", &text)?);
+                    let counts = crate::instrumentation::parse_instrumentation_counts(&text);
+                    let executed = counts.passed + counts.failed + counts.errors + counts.skipped;
+                    let complete = counts
+                        .numtests
+                        .is_some_and(|expected| expected > 0 && executed == expected);
+                    if !(output.success
+                        && !output.timed_out
+                        && output.exit_code == Some(0)
+                        && complete
+                        && counts.failed == 0
+                        && counts.errors == 0
+                        && counts.passed > 0)
+                    {
+                        hook_output_failed = true;
+                    }
                     (command, Some(text), output.exit_code)
                 }
                 Err(error) => {
@@ -334,7 +359,11 @@ pub async fn run_hook(
             || lower.contains("unable to resolve")
             || lower.contains("does not exist")
             || lower.contains("exception");
-        if am_failed || exit_code.unwrap_or(0) != 0 {
+        let text_check_applies = matches!(
+            hook.kind,
+            HookKind::Broadcast | HookKind::DeepLink | HookKind::Instrumentation
+        );
+        if (text_check_applies && am_failed) || exit_code != Some(0) || hook_output_failed {
             let error = ForgeError::new(ErrorCode::CommandFailed, format!("hook '{name}' failed"))
                 .with_context_string("output", truncate(output.trim(), 4000))
                 .with_artifacts(artifacts.clone());
@@ -435,6 +464,22 @@ async fn verification_once(
     verify: &HookVerification,
     trace: bool,
 ) -> Result<String> {
+    verification_snapshot(config, adb, session, run, verify, trace, true).await
+}
+
+/// Capture the raw verification state. With enforce=false (the must_change
+/// baseline) postconditions are NOT applied: a shell/command snapshot is
+/// returned even on non-zero exit, and a UI snapshot records observed
+/// texts/activity/package instead of demanding the expected ones.
+async fn verification_snapshot(
+    config: &ForgeConfig,
+    adb: &AdbClient,
+    session: &Session,
+    run: &RunContext,
+    verify: &HookVerification,
+    trace: bool,
+    enforce: bool,
+) -> Result<String> {
     let serial = session.serial()?.to_string();
     let timeout = Duration::from_secs(verify.timeout_secs.unwrap_or(15).max(1));
     if !verify.command.is_empty() {
@@ -450,7 +495,7 @@ async fn verification_once(
             spec = spec.env(key, value);
         }
         let output = Runner::new(trace).run(spec).await?;
-        if !output.success {
+        if enforce && !output.success {
             return Err(ForgeError::new(
                 ErrorCode::HookVerificationFailed,
                 "hook verification command exited unsuccessfully",
@@ -461,9 +506,20 @@ async fn verification_once(
         return Ok(output.stdout_text());
     }
     if let Some(shell) = &verify.shell {
+        if enforce {
+            let output = adb
+                .run_checked(
+                    Some(&serial),
+                    &["shell".to_string(), shell.clone()],
+                    Some(timeout),
+                    Some(4 * 1024 * 1024),
+                )
+                .await?;
+            return Ok(output.combined_text());
+        }
         let output = adb
-            .run_checked(
-                Some(&serial),
+            .shell_args_unchecked(
+                &serial,
                 &["shell".to_string(), shell.clone()],
                 Some(timeout),
                 Some(4 * 1024 * 1024),
@@ -482,13 +538,14 @@ async fn verification_once(
         );
         let hierarchy = ui.dump(&serial).await?;
         let focus = adb.current_focus(&serial).await;
-        let matches_text = verify.ui_text.as_deref().is_none_or(|expected| {
-            hierarchy.nodes.iter().any(|node| {
-                node.visible()
-                    && (node.text.as_deref() == Some(expected)
-                        || node.content_desc.as_deref() == Some(expected))
-            })
-        });
+        let matches_text = !enforce
+            || verify.ui_text.as_deref().is_none_or(|expected| {
+                hierarchy.nodes.iter().any(|node| {
+                    node.visible()
+                        && (node.text.as_deref() == Some(expected)
+                            || node.content_desc.as_deref() == Some(expected))
+                })
+            });
         if !matches_text {
             return Err(ForgeError::new(
                 ErrorCode::HookVerificationFailed,
@@ -501,12 +558,13 @@ async fn verification_once(
                 "Fix the hook route or point it at the screen that actually contains this label.",
             ));
         }
-        let matches_activity = verify.ui_activity.as_deref().is_none_or(|expected| {
-            focus
-                .as_ref()
-                .and_then(|focus| focus.activity.as_deref())
-                .is_some_and(|activity| activity == expected || activity.ends_with(expected))
-        });
+        let matches_activity = !enforce
+            || verify.ui_activity.as_deref().is_none_or(|expected| {
+                focus
+                    .as_ref()
+                    .and_then(|focus| focus.activity.as_deref())
+                    .is_some_and(|activity| activity == expected || activity.ends_with(expected))
+            });
         if !matches_activity {
             return Err(ForgeError::new(
                 ErrorCode::HookVerificationFailed,
@@ -521,9 +579,10 @@ async fn verification_once(
             )
             .with_suggestion("Fix the hook intent so it reaches the expected activity."));
         }
-        let matches_package = verify.ui_package.as_deref().is_none_or(|expected| {
-            focus.as_ref().map(|focus| focus.package.as_str()) == Some(expected)
-        });
+        let matches_package = !enforce
+            || verify.ui_package.as_deref().is_none_or(|expected| {
+                focus.as_ref().map(|focus| focus.package.as_str()) == Some(expected)
+            });
         if !matches_package {
             return Err(ForgeError::new(
                 ErrorCode::HookVerificationFailed,
@@ -538,11 +597,25 @@ async fn verification_once(
             )
             .with_suggestion("Fix the hook intent so it returns to the expected app."));
         }
+        let visible_texts: Vec<String> = hierarchy
+            .nodes
+            .iter()
+            .filter(|node| node.visible())
+            .filter_map(|node| {
+                node.text
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .or_else(|| node.content_desc.clone())
+            })
+            .take(200)
+            .collect();
         let state = serde_json::json!({
             "ui_text": verify.ui_text,
             "ui_activity": focus.as_ref().and_then(|focus| focus.activity.clone()),
             "ui_package": focus.as_ref().map(|focus| focus.package.clone()),
             "node_count": hierarchy.nodes.len(),
+            "visible_texts": visible_texts,
+            "focused_path": hierarchy.focused().first().map(|node| node.path.clone()),
         });
         return Ok(serde_json::to_string_pretty(&state)?);
     }
@@ -581,6 +654,14 @@ async fn run_verification(
                     .expect_not_contains
                     .as_deref()
                     .is_none_or(|unexpected| !after.contains(unexpected));
+                if verify.must_change && !changed {
+                    last_error = Some("verification output did not change".to_string());
+                } else if !contains {
+                    last_error =
+                        Some("verification output does not contain the expected text".to_string());
+                } else if !excluded {
+                    last_error = Some("verification output contains excluded text".to_string());
+                }
                 if (!verify.must_change || changed) && contains && excluded {
                     let artifact = write_output(run, "verification", "hook-verify", &after)?;
                     return Ok((

@@ -82,11 +82,7 @@ pub async fn app(cli: &Cli, ctx: &CliContext, command: &AppCommand) -> Result<Co
                 Some(&device),
                 true,
                 |run| async {
-                    let files = AppFiles::new(androidforge_adb::AdbClient::new(
-                        ctx.toolchain.require_adb()?,
-                        ctx.trace,
-                        Duration::from_secs(ctx.config.file.timeouts.adb_secs),
-                    ));
+                    let files = AppFiles::new(ctx.adb()?);
                     let transfer = files
                         .push(
                             &device.serial,
@@ -132,6 +128,7 @@ pub async fn app(cli: &Cli, ctx: &CliContext, command: &AppCommand) -> Result<Co
                     format!("Would pull {} to {}\n", args.remote, local.display()),
                 ));
             }
+            ctx.ensure_risk_allowed(&device, Risk::Data, "pulling app files")?;
             execute_in_run!(
                 ctx,
                 "app.file-pull",
@@ -494,6 +491,7 @@ async fn app_data_export(
         .with_optional_session(session_id(session.as_ref()))
         .with_device(device.serial.clone()));
     }
+    ctx.ensure_risk_allowed(&device, Risk::Data, "exporting app data")?;
     let package = args.package.clone();
     execute_in_run!(
         ctx,
@@ -893,6 +891,9 @@ async fn watch_oem_install_confirmation_during_install(
                 }
                 match tracker.observe(snapshot.clone(), &options, started.elapsed(), false) {
                     OemDialogDecision::Confirm(index) => {
+                        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
                         let tapped = async {
                             let button = snapshot.buttons.get(index)?.clone();
                             let node = hierarchy
@@ -938,7 +939,7 @@ pub(crate) async fn install_with_confirmation(
     // confirmation path only engages after an install actually fails with a
     // restricted-user/vendor-prompt signature, and it never bypasses the
     // Risk::Install gate enforced by install_request.
-    if !cli.wait_for_confirmation {
+    if ctx.dry_run || !cli.wait_for_confirmation {
         return install_request(ctx, &InstallRequest::from_args(args)).await;
     }
     let options = OemInstallConfirmationOptions {
@@ -954,11 +955,14 @@ pub(crate) async fn install_with_confirmation(
     // install is still pending.
     let session = ctx.load_session(true)?;
     let device = ctx.resolve_device(session.as_ref()).await?;
+    // No watcher (and therefore no UI tap) may exist before the install is
+    // known to be permitted on this device.
+    ctx.ensure_risk_allowed(&device, Risk::Install, "installing with OEM confirmation")?;
     let serial = device.serial.clone();
     let ui = ctx.ui_manager()?;
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watch_state = std::sync::Arc::new(std::sync::Mutex::new(OemWatchState::default()));
-    let watcher = tokio::spawn(watch_oem_install_confirmation_during_install(
+    let mut watcher = tokio::spawn(watch_oem_install_confirmation_during_install(
         ui.clone(),
         serial.clone(),
         options.clone(),
@@ -967,7 +971,13 @@ pub(crate) async fn install_with_confirmation(
     ));
     let first = install_request(ctx, &InstallRequest::from_args(args)).await;
     cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = tokio::time::timeout(Duration::from_secs(2), watcher).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut watcher)
+        .await
+        .is_err()
+    {
+        watcher.abort();
+        let _ = watcher.await;
+    }
     let watched_tap = watch_state
         .lock()
         .map(|state| state.tapped.clone())
@@ -1318,6 +1328,9 @@ const OEM_DENIAL_MARKERS: &[&str] = &[
 ];
 
 const OEM_DENIAL_BUTTONS: &[&str] = &[
+    "uninstall",
+    "delete",
+    "remove",
     "deny",
     "cancel",
     "reject",
@@ -1518,7 +1531,14 @@ impl OemConfirmationTracker {
         }
         let matched = matching_confirm_buttons(&snapshot, options);
         if matched.len() == 1 {
-            return OemDialogDecision::Confirm(matched[0]);
+            let index = matched[0];
+            // A confirm tap requires proven installer context: the installer
+            // surface itself, or strong OEM-dialog markers. A single exact
+            // "OK" on an unrelated app screen must never be tapped.
+            if snapshot_is_installer_surface(&snapshot) || looks_like_oem_dialog(&snapshot) {
+                return OemDialogDecision::Confirm(index);
+            }
+            return OemDialogDecision::Pending;
         }
         if matched.len() > 1 {
             return self.fail("multiple_confirm_buttons", snapshot, elapsed, None);
@@ -1614,13 +1634,41 @@ fn matching_confirm_buttons(
     if !exact.is_empty() {
         return exact;
     }
+    let word_contains = |label: &str, needle: &str| -> bool {
+        if needle.chars().count() > 3 {
+            return label.contains(needle);
+        }
+        let mut search_from = 0usize;
+        while let Some(found) = label[search_from..].find(needle) {
+            let start = search_from + found;
+            let end = start + needle.len();
+            let before_ok = start == 0
+                || !label[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric());
+            let after_ok = end >= label.len()
+                || !label[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric());
+            if before_ok && after_ok {
+                return true;
+            }
+            search_from = start + needle.len().max(1);
+            if search_from >= label.len() {
+                break;
+            }
+        }
+        false
+    };
     snapshot
         .buttons
         .iter()
         .enumerate()
         .filter(|(_, button)| {
             let label = button.label.to_lowercase();
-            !is_denial(&label) && needles.iter().any(|needle| label.contains(needle.as_str()))
+            !is_denial(&label) && needles.iter().any(|needle| word_contains(&label, needle))
         })
         .map(|(index, _)| index)
         .collect()

@@ -8,7 +8,6 @@ use androidforge_core::model::{ArtifactRef, BuildIdentity};
 use androidforge_core::paths::ForgePaths;
 use androidforge_core::run::RunContext;
 use androidforge_core::session::Session;
-use androidforge_core::util::relative_to;
 use androidforge_ui::UiManager;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -165,6 +164,7 @@ pub async fn run_conformance(
         }
     }
 
+    let mut flow_infra_error: Option<String> = None;
     let (flow_exit_code, flow_success, mut flow_artifacts, flow_warnings, flow_checks) =
         match &manifest.flow {
             ConformanceFlow::Script {
@@ -174,7 +174,11 @@ pub async fn run_conformance(
                 let command = command
                     .iter()
                     .map(|arg| resolve_command_arg(arg, config))
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect::<Result<Vec<_>>>()
+                    .inspect_err(|error| {
+                        flow_infra_error = Some(error.message().to_string());
+                    })
+                    .unwrap_or_default();
                 let mut options = crate::external::ExternalRunOptions::new(
                     command,
                     format!("conformance-{}", manifest.name),
@@ -206,13 +210,16 @@ pub async fn run_conformance(
                             flow_checks,
                         )
                     }
-                    Err(error) => (
-                        None,
-                        false,
-                        error.body().artifacts.clone(),
-                        vec![format!("script flow failed: {}", error.message())],
-                        Vec::new(),
-                    ),
+                    Err(error) => {
+                        flow_infra_error = Some(error.message().to_string());
+                        (
+                            None,
+                            false,
+                            error.body().artifacts.clone(),
+                            vec![format!("script flow failed: {}", error.message())],
+                            Vec::new(),
+                        )
+                    }
                 }
             }
             ConformanceFlow::Maestro { path, timeout_secs } => {
@@ -235,20 +242,23 @@ pub async fn run_conformance(
                         result.warnings,
                         Vec::new(),
                     ),
-                    Err(error) => (
-                        None,
-                        false,
-                        error.body().artifacts.clone(),
-                        vec![format!("maestro flow failed: {}", error.message())],
-                        Vec::new(),
-                    ),
+                    Err(error) => {
+                        flow_infra_error = Some(error.message().to_string());
+                        (
+                            None,
+                            false,
+                            error.body().artifacts.clone(),
+                            vec![format!("maestro flow failed: {}", error.message())],
+                            Vec::new(),
+                        )
+                    }
                 }
             }
             ConformanceFlow::Fixture { name } => {
                 let mut options = FixtureRunOptions::new(name.clone());
                 options.confirmed = confirmed;
                 options.trace = trace;
-                let result = run_fixture_with_data_policy(
+                match run_fixture_with_data_policy(
                     config,
                     session,
                     app,
@@ -258,18 +268,30 @@ pub async fn run_conformance(
                     &options,
                     allow_data_mutation,
                 )
-                .await?;
-                (
-                    Some(if result.status == FixtureStatus::Success {
-                        0
-                    } else {
-                        1
-                    }),
-                    result.status == FixtureStatus::Success,
-                    result.artifacts,
-                    result.warnings,
-                    Vec::new(),
-                )
+                .await
+                {
+                    Ok(result) => (
+                        Some(if result.status == FixtureStatus::Success {
+                            0
+                        } else {
+                            1
+                        }),
+                        result.status == FixtureStatus::Success,
+                        result.artifacts,
+                        result.warnings,
+                        Vec::new(),
+                    ),
+                    Err(error) => (
+                        Some(1),
+                        false,
+                        error.body().artifacts.clone(),
+                        vec![format!(
+                            "fixture flow failed: {}; expected-failure can still pass checks",
+                            error.message()
+                        )],
+                        Vec::new(),
+                    ),
+                }
             }
         };
     artifacts.append(&mut flow_artifacts);
@@ -278,8 +300,8 @@ pub async fn run_conformance(
     let mut checks = Vec::new();
     if let Some(expected_status) = &manifest.expect.status {
         let passed = match expected_status.as_str() {
-            "success" | "passed" => flow_success,
-            "failure" | "failed" => !flow_success,
+            "success" | "passed" => flow_success && flow_infra_error.is_none(),
+            "failure" | "failed" => !flow_success && flow_infra_error.is_none(),
             _ => false,
         };
         checks.push(ConformanceCheck {
@@ -299,8 +321,20 @@ pub async fn run_conformance(
             detail: None,
         });
     }
+    if let Some(detail) = &flow_infra_error {
+        checks.push(ConformanceCheck {
+            name: "flow_ran".to_string(),
+            passed: false,
+            expected: Some("flow executed".to_string()),
+            actual: Some("infrastructure error".to_string()),
+            detail: Some(serde_json::Value::String(detail.clone())),
+        });
+    }
     for pattern in &manifest.expect.artifacts {
-        let matched = find_artifact(&run.dir, pattern);
+        let matched = artifacts
+            .iter()
+            .find(|artifact| glob_match(pattern, &artifact.path))
+            .map(|artifact| artifact.path.clone());
         checks.push(ConformanceCheck {
             name: format!("artifact:{pattern}"),
             passed: matched.is_some(),
@@ -310,7 +344,7 @@ pub async fn run_conformance(
         });
     }
     if !manifest.expect.json_paths.is_empty() {
-        let report = serde_json::to_value(&run.report)?;
+        let report = serde_json::to_value(&run.report).unwrap_or(serde_json::Value::Null);
         for (path, expected) in &manifest.expect.json_paths {
             let actual = json_path(&report, path);
             checks.push(ConformanceCheck {
@@ -328,7 +362,13 @@ pub async fn run_conformance(
                 .to_string(),
         );
     }
-    let passed = if manifest.expect.status.is_some() {
+    let any_expectation = manifest.expect.status.is_some()
+        || manifest.expect.exit_code.is_some()
+        || !manifest.expect.artifacts.is_empty()
+        || !manifest.expect.json_paths.is_empty();
+    let passed = if flow_infra_error.is_some() {
+        false
+    } else if any_expectation {
         checks.iter().all(|check| check.passed)
     } else {
         flow_success && checks.iter().all(|check| check.passed)
@@ -361,6 +401,10 @@ pub async fn run_conformance(
             serde_json::to_value(&checks).unwrap_or(Value::Null),
         )
         .with_context_string("failed_checks", failed.join(", "))
+        .with_context(
+            "conformance_result",
+            serde_json::to_value(&result).unwrap_or(serde_json::Value::Null),
+        )
         .with_artifacts(artifacts.clone())
         .with_suggestion("Inspect the run's artifacts and `report.json`.")
         .session(session.id.clone());
@@ -556,28 +600,6 @@ fn resolve_local_path(value: &str, config: &ForgeConfig) -> PathBuf {
     }
 }
 
-fn find_artifact(root: &Path, pattern: &str) -> Option<String> {
-    let pattern = pattern.replace('\\', "/");
-    let mut files = Vec::new();
-    collect_files(root, root, &mut files);
-    files.sort();
-    files.into_iter().find(|path| glob_match(&pattern, path))
-}
-
-fn collect_files(root: &Path, directory: &Path, files: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(root, &path, files);
-        } else if path.is_file() {
-            files.push(relative_to(&path, root));
-        }
-    }
-}
-
 fn glob_match(pattern: &str, value: &str) -> bool {
     let pattern = pattern.to_ascii_lowercase().chars().collect::<Vec<_>>();
     let value = value
@@ -625,7 +647,10 @@ fn json_path(root: &Value, path: &str) -> Option<Value> {
     let path = path.strip_prefix("report.").unwrap_or(path);
     let mut current = root;
     for part in path.split('.') {
-        current = current.get(part)?;
+        current = match current {
+            Value::Array(items) => items.get(part.parse::<usize>().ok()?)?,
+            _ => current.get(part)?,
+        };
     }
     Some(current.clone())
 }

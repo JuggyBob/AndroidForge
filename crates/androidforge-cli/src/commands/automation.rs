@@ -546,18 +546,26 @@ pub async fn test(ctx: &CliContext, command: &TestCommand) -> Result<CommandSucc
                     let result =
                         run_maestro(&ctx.config, &adb, &session, run, &flow, timeout, ctx.trace)
                             .await?;
-                    Ok(success(
-                        "test.maestro",
-                        serde_json::to_value(&result)?,
-                        format!(
-                            "Maestro flow {} in {}ms.\n",
-                            if result.success { "passed" } else { "failed" },
-                            result.duration_ms
-                        ),
-                    )
-                    .with_artifacts(result.artifacts)
-                    .with_session(session.id.clone())
-                    .with_device(device.serial.clone()))
+                    if result.success {
+                        Ok(success(
+                            "test.maestro",
+                            serde_json::to_value(&result)?,
+                            format!("Maestro flow passed in {}ms.\n", result.duration_ms),
+                        )
+                        .with_artifacts(result.artifacts)
+                        .with_session(session.id.clone())
+                        .with_device(device.serial.clone()))
+                    } else {
+                        let value = serde_json::to_value(&result)?;
+                        Err(ForgeError::new(
+                            ErrorCode::CommandFailed,
+                            format!("Maestro flow failed with exit code {:?}", result.exit_code),
+                        )
+                        .with_context("maestro_result", value)
+                        .with_artifacts(result.artifacts.clone())
+                        .session(session.id.clone())
+                        .device(device.serial.clone()))
+                    }
                 },
             )
             .await

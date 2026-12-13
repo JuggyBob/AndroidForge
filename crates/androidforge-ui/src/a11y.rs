@@ -307,6 +307,14 @@ impl A11yReport {
 /// `text` as the name when `content-desc` is absent, so this mirrors the
 /// runtime behaviour rather than requiring a content description everywhere.
 pub fn accessible_label(node: &UiNode) -> Option<&str> {
+    if node.password {
+        // Never fall back to the typed secret as an accessible name.
+        return node
+            .content_desc
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+    }
     node.content_desc
         .as_deref()
         .map(str::trim)
@@ -488,6 +496,10 @@ pub fn audit_hierarchy(hierarchy: &UiHierarchy, options: A11yOptions) -> A11yRep
         }
     }
 
+    if report.findings.len() > options.max_findings {
+        report.findings.truncate(options.max_findings);
+        report.truncated = true;
+    }
     report
 }
 

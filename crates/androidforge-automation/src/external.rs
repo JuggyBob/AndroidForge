@@ -114,10 +114,13 @@ pub async fn run_external(
     {
         spec = spec.env(key, value);
     }
+    if options.package.is_none() {
+        spec = spec.env_remove("ANDROIDFORGE_PACKAGE");
+    }
     let output = match Runner::new(options.trace).run(spec).await {
         Ok(output) => output,
         Err(error) => {
-            let forge_error = ForgeError::from(error);
+            let forge_error = ForgeError::from(error).with_artifacts(artifacts.clone());
             let _ = run.finish_step_failure(step, &forge_error, artifacts.clone());
             return Err(forge_error);
         }
@@ -127,30 +130,48 @@ pub async fn run_external(
     let stderr_text = output.stderr_text();
     let command_display = options.command.join(" ");
 
-    let stdout_artifact = run
-        .write_text_artifact(
-            &format!("logs/run-{}-stdout.txt", short_id()),
-            "command_output",
-            Some("External command stdout"),
-            &stdout_text,
-        )
-        .ok()
-        .map(|artifact| {
+    if output.stdout_truncated {
+        warnings.push("stdout was truncated at the 16 MiB capture cap".to_string());
+    }
+    if output.stderr_truncated {
+        warnings.push("stderr was truncated at the 16 MiB capture cap".to_string());
+    }
+    let stdout_artifact = match run.write_text_artifact(
+        &format!("logs/run-{}-stdout.txt", short_id()),
+        "command_output",
+        Some("External command stdout"),
+        &stdout_text,
+    ) {
+        Ok(artifact) => {
             artifacts.push(artifact.clone());
-            artifact.path
-        });
-    let stderr_artifact = run
-        .write_text_artifact(
-            &format!("logs/run-{}-stderr.txt", short_id()),
-            "command_output",
-            Some("External command stderr"),
-            &stderr_text,
-        )
-        .ok()
-        .map(|artifact| {
+            Some(artifact.path)
+        }
+        Err(error) => {
+            warnings.push(format!(
+                "could not write stdout artifact: {}",
+                error.message()
+            ));
+            None
+        }
+    };
+    let stderr_artifact = match run.write_text_artifact(
+        &format!("logs/run-{}-stderr.txt", short_id()),
+        "command_output",
+        Some("External command stderr"),
+        &stderr_text,
+    ) {
+        Ok(artifact) => {
             artifacts.push(artifact.clone());
-            artifact.path
-        });
+            Some(artifact.path)
+        }
+        Err(error) => {
+            warnings.push(format!(
+                "could not write stderr artifact: {}",
+                error.message()
+            ));
+            None
+        }
+    };
 
     if options.capture_logcat {
         match collect_logcat_tail(
@@ -174,13 +195,17 @@ pub async fn run_external(
                         warnings.push(format!("could not write run logcat: {}", error.message()))
                     }
                 }
-                if let Ok(artifact) = run.write_text_artifact(
+                match run.write_text_artifact(
                     "logs/run-logcat-filtered.txt",
                     "logcat_filtered",
                     Some("Package/process-filtered logcat around the external command"),
                     &logcat.filtered,
                 ) {
-                    artifacts.push(artifact);
+                    Ok(artifact) => artifacts.push(artifact),
+                    Err(error) => warnings.push(format!(
+                        "could not write filtered logcat: {}",
+                        error.message()
+                    )),
                 }
             }
             Err(error) => warnings.push(format!("logcat collection failed: {}", error.message())),
@@ -244,7 +269,12 @@ pub async fn run_external(
             warnings.extend(bundle.warnings);
             error = error.with_artifacts(bundle.artifacts);
         }
-        run.finish_step_failure(step, &error, artifacts.clone())?;
+        if let Err(finish_error) = run.finish_step_failure(step, &error, artifacts.clone()) {
+            warnings.push(format!(
+                "could not record the failed step outcome: {}",
+                finish_error.message()
+            ));
+        }
         return Ok(ExternalRunResult {
             name: options.name.clone(),
             command: command_display,
@@ -267,7 +297,12 @@ pub async fn run_external(
         "stdout_bytes": output.stdout.len(),
         "stderr_bytes": output.stderr.len(),
     });
-    run.finish_step_success(step, details, artifacts.clone())?;
+    if let Err(finish_error) = run.finish_step_success(step, details, artifacts.clone()) {
+        warnings.push(format!(
+            "could not record the successful step outcome: {}",
+            finish_error.message()
+        ));
+    }
     Ok(ExternalRunResult {
         name: options.name.clone(),
         command: command_display,
@@ -297,10 +332,9 @@ fn external_environment(
         "ANDROIDFORGE_SERIAL".to_string(),
         session.serial.clone().unwrap_or_default(),
     );
-    env.insert(
-        "ANDROIDFORGE_PACKAGE".to_string(),
-        package.unwrap_or_default().to_string(),
-    );
+    if let Some(package) = package {
+        env.insert("ANDROIDFORGE_PACKAGE".to_string(), package.to_string());
+    }
     env.insert(
         "ANDROIDFORGE_ARTIFACTS".to_string(),
         run.dir.to_string_lossy().into_owned(),

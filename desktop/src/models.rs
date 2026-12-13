@@ -1438,6 +1438,7 @@ pub struct DeviceWallCell {
     /// Where `foreground_app` came from ("device health", "inspector", ...).
     pub foreground_source: Option<String>,
     pub latest_screenshot_path: Option<String>,
+    pub screenshot_run_dir: Option<String>,
     pub latest_run_id: Option<String>,
     pub latest_run_status: Option<String>,
 }

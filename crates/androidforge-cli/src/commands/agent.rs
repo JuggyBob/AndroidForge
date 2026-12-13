@@ -564,14 +564,23 @@ async fn test(cli: &Cli, args: &AgentTestArgs) -> Result<CommandSuccess> {
         }),
     );
 
-    let target_avd = args
-        .avd
-        .clone()
-        .or_else(|| ctx.config.file.project.default_avd.clone());
-    let target_serial = args
-        .serial
-        .clone()
-        .or_else(|| ctx.config.file.project.default_device.clone());
+    if args.avd.is_some() && args.serial.is_some() {
+        return Err(ForgeError::invalid_argument(
+            "pass either --avd or --serial, not both",
+        ));
+    }
+    // Exactly one ensure target, with context precedence:
+    // agent --serial > agent --avd > default_avd > default_device.
+    // (session ensure rejects avd+serial together.)
+    let (target_avd, target_serial) = if let Some(serial) = args.serial.clone() {
+        (None, Some(serial))
+    } else if let Some(avd) = args.avd.clone() {
+        (Some(avd), None)
+    } else if let Some(avd) = ctx.config.file.project.default_avd.clone() {
+        (Some(avd), None)
+    } else {
+        (None, ctx.config.file.project.default_device.clone())
+    };
 
     if ctx.dry_run {
         return dry_run(&ctx, args, state, target_avd, target_serial).await;
@@ -735,6 +744,44 @@ async fn test(cli: &Cli, args: &AgentTestArgs) -> Result<CommandSuccess> {
                 }
             }
         };
+        // Pin the resolved session for every downstream stage (the pointer
+        // branch previously left ctx.session_arg unset, so a concurrent
+        // pointer flip could retarget install/fixture stages), and refuse
+        // explicit agent targets the reused session does not satisfy.
+        ctx.session_arg = Some(session.id.clone());
+        let target_mismatch = if let Some(want) = &args.serial {
+            (session.serial.as_deref() != Some(want.as_str())).then(|| {
+                format!(
+                    "--serial {want} does not match session {} device {:?}",
+                    session.id, session.serial
+                )
+            })
+        } else if let Some(want) = &args.avd {
+            (session.avd.as_deref() != Some(want.as_str())).then(|| {
+                format!(
+                    "--avd {want} does not match session {} AVD {:?}",
+                    session.id, session.avd
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(message) = target_mismatch {
+            state.fail(
+                "resolve_session",
+                session_started,
+                stage_argv(&[
+                    "androidforge",
+                    "session",
+                    "inspect",
+                    "--session",
+                    session.id.as_str(),
+                    "--json",
+                ]),
+                ForgeError::new(ErrorCode::InvalidArgument, message),
+            );
+            break 'pipeline;
+        }
         if !state
             .stages
             .iter()
@@ -1683,5 +1730,39 @@ fn dry_run_execute_argv(ctx: &CliContext, args: &AgentTestArgs) -> Vec<String> {
         argv.push("--install".to_string());
     }
     argv.push("--json".to_string());
+    for split in &args.split {
+        argv.extend(["--split".to_string(), split.to_string_lossy().into_owned()]);
+    }
+    if ctx.yes {
+        argv.push("--yes".to_string());
+    }
+    if ctx.allow_physical_mutation {
+        argv.push("--allow-physical-mutation".to_string());
+    }
+    if ctx.scoped_physical.app_control {
+        argv.push("--allow-physical-app-control".to_string());
+    }
+    if ctx.scoped_physical.data {
+        argv.push("--allow-physical-data".to_string());
+    }
+    if ctx.scoped_physical.network {
+        argv.push("--allow-physical-network".to_string());
+    }
+    if ctx.scoped_physical.install {
+        argv.push("--allow-physical-install".to_string());
+    }
+    if ctx.scoped_physical.input {
+        argv.push("--allow-physical-input".to_string());
+    }
+    if let Some(session) = &ctx.session_arg {
+        argv.extend(["--session".to_string(), session.clone()]);
+    }
+    if let Some(serial) = &ctx.serial_arg {
+        argv.extend(["--serial".to_string(), serial.clone()]);
+    }
+    if let Ok(Some(server)) = ctx.toolchain.remote_adb_server() {
+        argv.extend(["--adb-host".to_string(), server.host().to_string()]);
+        argv.extend(["--adb-port".to_string(), server.port().to_string()]);
+    }
     argv
 }
