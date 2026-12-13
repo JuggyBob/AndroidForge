@@ -1922,10 +1922,11 @@ fn call_tool(id: Value, params: &Value) -> Value {
     // The advertised tool list is the dispatch boundary. Without this check a
     // caller can invoke a hidden catalog entry (for example the unsafe `adb` or
     // `run exec` wrappers) by name even though `tools/list` omits it.
-    if !tool_definitions()
+    let definitions = tool_definitions();
+    let Some(tool) = definitions
         .iter()
-        .any(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
-    {
+        .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+    else {
         return result_response(
             id,
             json!({
@@ -1933,11 +1934,43 @@ fn call_tool(id: Value, params: &Value) -> Value {
                 "isError": true,
             }),
         );
-    }
+    };
     let arguments = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // Enforce the advertised schema's required arguments: an omitted or
+    // mistyped session must never silently fall back to the ambient
+    // session and operate on the wrong device.
+    if let Some(required) = tool
+        .pointer("/inputSchema/required")
+        .and_then(Value::as_array)
+    {
+        for requirement in required {
+            let Some(key) = requirement.as_str() else {
+                continue;
+            };
+            let present = arguments.get(key).is_some_and(|value| {
+                !value.is_null() && !value.as_str().is_some_and(|text| text.trim().is_empty())
+            });
+            if !present {
+                return error_response(id, -32602, &format!("{name} requires argument '{key}'"));
+            }
+        }
+    }
+    for key in ["session", "serial"] {
+        if let Some(value) = arguments.get(key)
+            && !value.is_null()
+            && !value.is_string()
+            && !value.is_array()
+        {
+            return error_response(
+                id,
+                -32602,
+                &format!("{name} argument '{key}' must be a string"),
+            );
+        }
+    }
     match tool_argv(name, &arguments) {
         Ok(argv) => {
             let (success, stdout, stderr) = run_cli(&argv);

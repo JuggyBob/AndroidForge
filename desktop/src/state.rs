@@ -1036,6 +1036,7 @@ pub enum AppEvent {
     },
     InstallPreview {
         path: PathBuf,
+        session: String,
         result: std::result::Result<Value, String>,
     },
     Update(std::result::Result<UpdateCheck, String>),

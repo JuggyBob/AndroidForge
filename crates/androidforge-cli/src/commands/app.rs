@@ -129,6 +129,18 @@ pub async fn app(cli: &Cli, ctx: &CliContext, command: &AppCommand) -> Result<Co
                 ));
             }
             ctx.ensure_risk_allowed(&device, Risk::Data, "pulling app files")?;
+            if local.is_file() && !ctx.yes {
+                return Err(ForgeError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "local destination {} already exists; refusing to overwrite it",
+                        local.display()
+                    ),
+                )
+                .with_suggestion(
+                    "Pass --yes to overwrite the existing host file, or choose a new destination.",
+                ));
+            }
             execute_in_run!(
                 ctx,
                 "app.file-pull",
@@ -650,6 +662,34 @@ async fn app_data_reset(ctx: &CliContext, args: &AppDataResetArgs) -> Result<Com
         .with_suggestion("Use --backup-current <path> to preserve the current data first."));
     }
     ctx.ensure_risk_allowed(&device, Risk::Data, "resetting app data")?;
+    // Preflight BEFORE backup/clear: a missing baseline must never leave
+    // the app cleared with nothing to restore, and the backup must never
+    // be allowed to overwrite the baseline itself.
+    if let Some(baseline) = &baseline_path
+        && !baseline.is_file()
+    {
+        return Err(ForgeError::new(
+            ErrorCode::FileNotFound,
+            format!(
+                "baseline {} does not exist; refusing to clear app data",
+                baseline.display()
+            ),
+        ));
+    }
+    if let (Some(backup), Some(baseline)) = (&backup_path, &baseline_path) {
+        let canonical = |path: &std::path::Path| {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        if canonical(backup) == canonical(baseline) {
+            return Err(ForgeError::new(
+                ErrorCode::InvalidArgument,
+                "--backup-current must not be the same file as --baseline",
+            )
+            .with_suggestion(
+                "Choose a different backup path so the baseline is not overwritten.",
+            ));
+        }
+    }
     let package = args.package.clone();
     execute_in_run!(
         ctx,
@@ -665,9 +705,38 @@ async fn app_data_reset(ctx: &CliContext, args: &AppDataResetArgs) -> Result<Com
                 backup = Some(files.backup_data(&device.serial, &package, path).await?);
             }
             let app = ctx.app_manager()?;
-            let clear_output = app.clear_data(&device.serial, &package).await?;
+            let clear_output = match app.clear_data(&device.serial, &package).await {
+                Ok(output) => output,
+                Err(error) => {
+                    let error = if backup.is_some()
+                        && let Some(path) = &backup_path
+                    {
+                        error.with_context_string("backup_saved_to", path.display().to_string())
+                    } else {
+                        error
+                    };
+                    return Err(error);
+                }
+            };
             let restore = if let Some(path) = &baseline_path {
-                Some(files.restore_data(&device.serial, &package, path).await?)
+                Some(
+                    match files.restore_data(&device.serial, &package, path).await {
+                        Ok(transfer) => transfer,
+                        Err(error) => {
+                            let error = if backup.is_some()
+                                && let Some(backup_path) = &backup_path
+                            {
+                                error.with_context_string(
+                                    "backup_saved_to",
+                                    backup_path.display().to_string(),
+                                )
+                            } else {
+                                error
+                            };
+                            return Err(error);
+                        }
+                    },
+                )
             } else {
                 None
             };

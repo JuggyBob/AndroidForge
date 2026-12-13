@@ -156,8 +156,14 @@ impl App {
                     }
                 }
             }
-            AppEvent::InstallPreview { path, result } => {
-                if self.install.apk_path.as_deref() != Some(path.as_path()) {
+            AppEvent::InstallPreview {
+                path,
+                session,
+                result,
+            } => {
+                if self.install.apk_path.as_deref() != Some(path.as_path())
+                    || self.selected_session.as_deref() != Some(session.as_str())
+                {
                     return;
                 }
                 self.install.preview_loading = false;

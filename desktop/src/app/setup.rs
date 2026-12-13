@@ -12,6 +12,11 @@ impl App {
             self.setup.test_error = Some("Connect a compatible CLI first.".to_string());
             return;
         }
+        if self.active_operation() {
+            self.setup.test_error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            return;
+        }
         if let Some(session) = self
             .sessions
             .value
@@ -20,8 +25,12 @@ impl App {
             .find(|session| matches!(session.state.as_str(), "ready" | "attached"))
         {
             self.setup.test_ok = Some(true);
+            let same_as_test_session =
+                self.setup.test_session.as_deref() == Some(session.id.as_str());
             self.setup.test_session = Some(session.id.clone());
-            self.setup.created_session = false;
+            if !same_as_test_session {
+                self.setup.created_session = false;
+            }
             self.setup.test_running = false;
             self.setup.test_error = None;
             self.setup.test_log.push(format!(

@@ -2229,16 +2229,35 @@ async fn logcat_poll(ctx: &CliContext, args: &LogcatPollArgs) -> Result<CommandS
     )
     .await?;
     let total = peek.line_count;
-    // The cursor indexes a sliding newest-N window, not an absolute buffer
-    // position: once the window is full, a caught-up cursor can never
-    // advance by skipping. Treat that as a reset (full window) instead of
-    // silently empty deltas forever.
-    let full_window = peek.truncated || total >= window;
-    let reset = args.cursor > total || (full_window && args.cursor > 0 && args.cursor >= total);
-    let start = if reset {
-        0
+    // Prefer the content anchor (hash of the last line previously returned):
+    // a positional cursor indexes a sliding newest-N window and silently
+    // stalls/duplicates once the ring buffer rotates. Without an anchor,
+    // fall back to the positional cursor with a full-window reset.
+    let anchor_hash = args
+        .cursor_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|hash| !hash.is_empty());
+    let (start, reset) = if let Some(hash) = anchor_hash {
+        match peek
+            .lines
+            .iter()
+            .rposition(|line| sha256_hex(line.as_bytes()) == hash)
+        {
+            Some(index) => (index + 1, false),
+            None => (0, true),
+        }
     } else {
-        args.cursor.min(peek.lines.len())
+        let full_window = peek.truncated || total >= window;
+        let reset = args.cursor > total || (full_window && args.cursor > 0 && args.cursor >= total);
+        (
+            if reset {
+                0
+            } else {
+                args.cursor.min(peek.lines.len())
+            },
+            reset,
+        )
     };
     let redactor = logcat_redactor(ctx, &args.redact_patterns);
     let delta: Vec<String> = peek
@@ -2251,10 +2270,16 @@ async fn logcat_poll(ctx: &CliContext, args: &LogcatPollArgs) -> Result<CommandS
         })
         .collect();
     let mut notes = peek.notes.clone();
-    if reset {
+    if reset && anchor_hash.is_some() {
+        notes.push(
+            "cursor anchor line is no longer in the current window (buffer rotated); returned the full window"
+                .to_string(),
+        );
+    } else if reset {
         notes.push(format!("cursor {cursor} is beyond the current {total}-line window (buffer rotated or window changed); returned the full window", cursor = args.cursor));
     }
-    Ok(success("diagnostics.logcat.poll", serde_json::json!({"lines": delta, "line_count": delta.len(), "cursor": args.cursor, "next_cursor": total, "total_lines": total, "window_lines": peek.line_count, "buffer_reset": reset, "truncated": peek.truncated, "captured_at": peek.captured_at, "notes": notes}), format!("Logcat delta: {} new line(s) (cursor {} -> {})\n", delta.len(), args.cursor, total)).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(device.serial.clone()))
+    let next_cursor_hash = peek.lines.last().map(|line| sha256_hex(line.as_bytes()));
+    Ok(success("diagnostics.logcat.poll", serde_json::json!({"lines": delta, "line_count": delta.len(), "cursor": args.cursor, "next_cursor": total, "next_cursor_hash": next_cursor_hash, "total_lines": total, "window_lines": peek.line_count, "buffer_reset": reset, "truncated": peek.truncated, "captured_at": peek.captured_at, "notes": notes}), format!("Logcat delta: {} new line(s) (cursor {} -> {})\n", delta.len(), args.cursor, total)).with_optional_session(session.as_ref().map(|s| s.id.clone())).with_device(device.serial.clone()))
 }
 
 async fn logcat_peek(ctx: &CliContext, args: &LogcatPeekArgs) -> Result<CommandSuccess> {

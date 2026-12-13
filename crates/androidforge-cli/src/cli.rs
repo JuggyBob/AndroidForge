@@ -2541,6 +2541,10 @@ pub struct LogcatPollArgs {
     /// Line cursor from a previous poll (0 = from the start of the window).
     #[arg(long, default_value_t = 0)]
     pub cursor: usize,
+    /// Content anchor from a previous poll's next_cursor_hash: the delta is
+    /// everything after the window line with this hash, immune to ring-buffer rotation.
+    #[arg(long)]
+    pub cursor_hash: Option<String>,
     /// Keep the package's process logs plus lines that mention the package name.
     #[arg(long)]
     pub package: Option<String>,

@@ -183,8 +183,10 @@ impl App {
                 &session,
             ])
             .timeout(Duration::from_secs(120));
+        let preview_session = session.clone();
         self.spawn_event(ctx, move || AppEvent::InstallPreview {
             path: path.clone(),
+            session: preview_session,
             result: runner
                 .run_success(&invocation)
                 .map_err(|error| error.to_string())
