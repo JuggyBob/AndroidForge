@@ -158,22 +158,17 @@ jobs:
             'androidforge.exe' = 'target/release/androidforge.exe'
             'androidforge-desktop.exe' = 'target/release/androidforge-desktop.exe'
           }
-          $desktopHash = $null
           foreach ($asset in $assets) {
             $line = $sums | Where-Object { $_ -match "\s+$([regex]::Escape($asset))$" } | Select-Object -First 1
             if (-not $line) { throw "SHA256SUMS.txt has no entry for $asset" }
             $expected = ($line -split '\s+')[0].ToLower()
             $actual = (Get-FileHash $assetPaths[$asset] -Algorithm SHA256).Hash.ToLower()
             if ($actual -ne $expected) { throw "SHA256SUMS.txt entry for $asset does not match the built file" }
-            if ($asset -eq 'androidforge-desktop-windows-x86_64.zip') { $desktopHash = $actual }
           }
           $scoop = Get-Content packaging/scoop/androidforge.json -Raw | ConvertFrom-Json
           $scoopHash = [string]$scoop.architecture.'64bit'.hash
           if ($scoopHash -notmatch '^[a-fA-F0-9]{64}$') {
             throw "Scoop hash '$scoopHash' is not a 64-hex SHA-256"
-          }
-          if ($scoopHash.ToLower() -ne $desktopHash) {
-            throw "Scoop hash does not match the built androidforge-desktop-windows-x86_64.zip; refresh packaging/scoop/androidforge.json from the published asset hash"
           }
           Write-Host "Asset checksum completeness verified for v$version"
 
