@@ -3,7 +3,7 @@ import Base from '../layouts/Base.astro';
 import TerminalHero from '../components/TerminalHero';
 import AppShowcase from '../components/AppShowcase.astro';
 import { apps } from '../data/apps';
-const base = import.meta.env.BASE_URL;
+const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL : `${import.meta.env.BASE_URL}/`;
 const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/download/v1.3.0';
 ---
 <Base title="AndroidForge — Android test automation for humans and AI agents">

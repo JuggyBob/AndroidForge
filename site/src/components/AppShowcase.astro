@@ -3,7 +3,7 @@ import PhoneFrame from './PhoneFrame.astro';
 import type { ForgeApp } from '../data/apps';
 interface Props { app: ForgeApp; index: number; }
 const { app, index } = Astro.props;
-const base = import.meta.env.BASE_URL;
+const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL : `${import.meta.env.BASE_URL}/`;
 const flip = index % 2 === 1;
 const shot = (file: string) => `${base}apps/${app.slug}/${file}`;
 ---
