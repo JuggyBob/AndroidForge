@@ -35,7 +35,19 @@ html { scrollbar-width: thin; scrollbar-color: #4a3423 #09090b; }
   background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 .text-glow { text-shadow: 0 0 32px rgba(255,106,43,0.45); }
-.glass { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); backdrop-filter: blur(12px); }
+.glass {
+  background: linear-gradient(135deg, rgba(255,255,255,0.09), rgba(255,255,255,0.02) 55%);
+  border: 1px solid rgba(255,255,255,0.12);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), inset 0 -1px 0 rgba(0,0,0,0.25), 0 24px 50px -24px rgba(0,0,0,0.75);
+}
+.pop-card { transition: transform 0.45s cubic-bezier(0.22,1,0.36,1), border-color 0.45s, box-shadow 0.45s; }
+.pop-card:hover { transform: translateY(-6px) scale(1.02); border-color: rgba(255,106,43,0.5); box-shadow: inset 0 1px 0 rgba(255,255,255,0.18), 0 30px 60px -20px rgba(255,106,43,0.28), 0 24px 50px -24px rgba(0,0,0,0.8); }
+.cursor-glow {
+  background: radial-gradient(540px circle at var(--mx, 50%) var(--my, 30%), rgba(255,178,94,0.16), rgba(255,106,43,0.07) 42%, transparent 72%);
+  transition: opacity 0.6s;
+}
 .device-frame {
   border-radius: 2.6rem; border: 1px solid rgba(255,255,255,0.14);
   background: linear-gradient(160deg, #1c1c22, #0c0c10 55%);

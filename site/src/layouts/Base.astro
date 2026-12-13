@@ -51,6 +51,23 @@ const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL :
             });
           });
         }
+        // Hero cursor glow: a pastel ember halo that follows the pointer.
+        const glow = document.querySelector('[data-cursor-glow]');
+        if (glow && !reduced) {
+          const hero = glow.closest('section') || glow.parentElement;
+          let raf = null;
+          let lastEv = null;
+          hero.addEventListener('pointermove', ev => {
+            lastEv = ev;
+            if (raf) return;
+            raf = requestAnimationFrame(() => {
+              const r = hero.getBoundingClientRect();
+              glow.style.setProperty('--mx', (((lastEv.clientX - r.left) / r.width) * 100).toFixed(2) + '%');
+              glow.style.setProperty('--my', (((lastEv.clientY - r.top) / r.height) * 100).toFixed(2) + '%');
+              raf = null;
+            });
+          });
+        }
         // Docs scrollspy.
         const spyLinks = document.querySelectorAll('[data-spy-link]');
         if (spyLinks.length && 'IntersectionObserver' in window) {

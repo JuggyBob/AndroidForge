@@ -10,10 +10,11 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
   <section class="relative overflow-hidden pt-36 pb-16 sm:pt-44">
     <div class="grid-bg absolute inset-0"></div>
     <div class="aurora absolute -top-40 left-1/2 h-[480px] w-[820px] rounded-full bg-ember/15 blur-[140px] pointer-events-none"></div>
+    <div class="cursor-glow absolute inset-0 pointer-events-none" data-cursor-glow></div>
     <div class="absolute top-64 -right-32 h-96 w-96 rounded-full bg-amber-500/10 blur-[120px] pointer-events-none"></div>
     <div class="noise absolute inset-0 pointer-events-none"></div>
-    <div class="relative mx-auto max-w-7xl px-5 sm:px-8 grid lg:grid-cols-2 gap-14 items-center">
-      <div>
+    <div class="relative mx-auto max-w-7xl px-5 sm:px-8 grid lg:grid-cols-12 gap-14 items-center">
+      <div class="lg:col-span-5">
         <p class="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 font-mono text-xs text-fog">
           <span class="h-1.5 w-1.5 rounded-full bg-ember"></span> v1.3.0 · 248 commands · 249 MCP tools
         </p>
@@ -37,7 +38,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
           ))}
         </div>
       </div>
-      <div class="float-slow">
+      <div class="lg:col-span-7 tilt-perspective" data-tilt>
         <TerminalHero client:load />
       </div>
     </div>
@@ -63,32 +64,32 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
     <h2 class="mt-3 text-4xl sm:text-5xl font-semibold tracking-tight" data-reveal>A Rust toolchain,<br class="hidden sm:block" /> end to end</h2>
     <p class="mt-4 text-fog max-w-2xl leading-relaxed" data-reveal>One fast, dependency-free Rust binary — CLI, MCP server and desktop studio in a single static executable, with the androidforge-* crates published on crates.io to embed directly. No runtime, no interpreter, no cold-start tax on every agent call.</p>
     <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+      <div class="glass pop-card rounded-2xl p-6" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linejoin="round"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z" /></svg>
         <h3 class="mt-4 text-lg font-semibold">MCP-native</h3>
         <p class="mt-2 text-sm text-fog leading-relaxed">249 tools over Model Context Protocol, plus a full 248-command CLI with identical semantics — all in one static Rust binary. Your coding agent observes and acts directly.</p>
       </div>
-      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+      <div class="glass pop-card rounded-2xl p-6" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /></svg>
         <h3 class="mt-4 text-lg font-semibold">Occlusion-aware UI</h3>
         <p class="mt-2 text-sm text-fog leading-relaxed">Taps fail closed when a later element covers the tap centre, and password fields stay masked in every observation, receipt and report.</p>
       </div>
-      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+      <div class="glass pop-card rounded-2xl p-6" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg>
         <h3 class="mt-4 text-lg font-semibold">Durable jobs &amp; runs</h3>
         <p class="mt-2 text-sm text-fog leading-relaxed">Background builds and tests with persisted records, heartbeats and cancellation; every run keeps a queryable report with artifacts.</p>
       </div>
-      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+      <div class="glass pop-card rounded-2xl p-6" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><path d="M12 3l7 3v5c0 5-3.5 8-7 10-3.5-2-7-5-7-10V6l7-3z" /><path d="M9 12l2 2 4-4" /></svg>
         <h3 class="mt-4 text-lg font-semibold">Safety by default</h3>
         <p class="mt-2 text-sm text-fog leading-relaxed">Physical devices need scoped consent flags, secrets are redacted everywhere, and privacy-safe export refuses to write while residue remains.</p>
       </div>
-      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+      <div class="glass pop-card rounded-2xl p-6" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4" width="18" height="14" rx="2" /><path d="M3 15l5-5 4 4 3-3 6 6" /><circle cx="9" cy="8" r="1.6" /></svg>
         <h3 class="mt-4 text-lg font-semibold">Evidence everywhere</h3>
         <p class="mt-2 text-sm text-fog leading-relaxed">Screenshots, hierarchy dumps, logcat, framestats and failure bundles attach to runs automatically — proof, not vibes.</p>
       </div>
-      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+      <div class="glass pop-card rounded-2xl p-6" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.5" /><path d="M11 18.5h2" /></svg>
         <h3 class="mt-4 text-lg font-semibold">Emulators to phones</h3>
         <p class="mt-2 text-sm text-fog leading-relaxed">Native Rust session core: AVD and hardware lifecycle, supervision with bounded auto-restart, snapshots and remote ADB over LAN — compiled speed, zero runtime footprint.</p>
@@ -102,12 +103,12 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
       <h2 class="text-3xl sm:text-4xl font-semibold tracking-tight">Forge your first session</h2>
       <p class="mt-3 text-fog max-w-xl">Grab the Windows installer, use Scoop, or build from crates.io — then connect your agent over MCP.</p>
       <div class="mt-8 grid gap-4 md:grid-cols-3 items-stretch">
-        <div class="rounded-xl bg-black/40 border border-white/10 p-5 flex flex-col">
+        <div class="glass pop-card rounded-xl p-5 flex flex-col">
           <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Windows installer</p>
           <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Latest release, always. SHA-256 verified against SHA256SUMS.txt on the release page.</p>
           <a href={`${releaseBase}/androidforge-windows-x86_64-setup.exe`} class="mt-4 inline-flex w-fit rounded-full bg-ember px-4 py-2 text-sm font-semibold text-ink hover:bg-ember-soft transition-colors">Download setup.exe</a>
         </div>
-        <div class="rounded-xl bg-black/40 border border-white/10 p-5 flex flex-col">
+        <div class="glass pop-card rounded-xl p-5 flex flex-col">
           <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Scoop</p>
           <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Manifest ships in this repo. Updates flow through your usual <span class="font-mono text-cream/80">scoop update</span>.</p>
           <div class="mt-4 flex items-center justify-between gap-3 rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
@@ -115,7 +116,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
             <button data-copy="scoop install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
           </div>
         </div>
-        <div class="rounded-xl bg-black/40 border border-white/10 p-5 flex flex-col">
+        <div class="glass pop-card rounded-xl p-5 flex flex-col">
           <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Cargo</p>
           <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Builds the same binaries from crates.io — <span class="font-mono text-cream/80">androidforge</span> plus the embeddable <span class="font-mono text-cream/80">androidforge-*</span> crates.</p>
           <div class="mt-4 flex items-center justify-between gap-3 rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
