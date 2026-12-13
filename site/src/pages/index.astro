@@ -4,12 +4,13 @@ import TerminalHero from '../components/TerminalHero';
 import AppShowcase from '../components/AppShowcase.astro';
 import { apps } from '../data/apps';
 const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL : `${import.meta.env.BASE_URL}/`;
-const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/download/v1.3.0';
+const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/download';
 ---
 <Base title="AndroidForge — Android test automation for humans and AI agents">
   <section class="relative overflow-hidden pt-36 pb-16 sm:pt-44">
     <div class="grid-bg absolute inset-0"></div>
-    <div class="absolute -top-40 left-1/2 -translate-x-1/2 h-[480px] w-[820px] rounded-full bg-ember/15 blur-[140px] pointer-events-none"></div>
+    <div class="aurora absolute -top-40 left-1/2 h-[480px] w-[820px] rounded-full bg-ember/15 blur-[140px] pointer-events-none"></div>
+    <div class="absolute top-64 -right-32 h-96 w-96 rounded-full bg-amber-500/10 blur-[120px] pointer-events-none"></div>
     <div class="noise absolute inset-0 pointer-events-none"></div>
     <div class="relative mx-auto max-w-7xl px-5 sm:px-8 grid lg:grid-cols-2 gap-14 items-center">
       <div>
@@ -49,7 +50,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/download/
   </section>
 
   <div class="mx-auto max-w-7xl px-5 sm:px-8">
-    <div class="border-t border-white/5 pt-4">
+    <div id="apps" class="border-t border-white/5 pt-4 scroll-mt-24">
       <p class="font-mono text-xs tracking-[0.25em] uppercase text-ember" data-reveal>Showcase</p>
       <h2 class="mt-3 text-4xl sm:text-5xl font-semibold tracking-tight" data-reveal>Built with AndroidForge</h2>
       <p class="mt-4 text-fog max-w-2xl leading-relaxed" data-reveal>Five production Android apps, each developed and device-verified with AndroidForge — fixtures, conformance flows, hooks and matrix runs included. Their agents didn't just use the toolchain; they left twelve filed issues that made it harder.</p>
@@ -58,13 +59,14 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/download/
   </div>
 
   <section id="features" class="scroll-mt-28 mx-auto max-w-7xl px-5 sm:px-8 pt-10 pb-4">
-    <p class="font-mono text-xs tracking-[0.25em] uppercase text-ember" data-reveal>Under the hood</p>
-    <h2 class="mt-3 text-4xl sm:text-5xl font-semibold tracking-tight" data-reveal>Everything an agent needs<br class="hidden sm:block" /> to drive Android</h2>
+    <p class="font-mono text-xs tracking-[0.25em] uppercase text-ember" data-reveal>Forged in Rust</p>
+    <h2 class="mt-3 text-4xl sm:text-5xl font-semibold tracking-tight" data-reveal>A Rust toolchain,<br class="hidden sm:block" /> end to end</h2>
+    <p class="mt-4 text-fog max-w-2xl leading-relaxed" data-reveal>One fast, dependency-free Rust binary — CLI, MCP server and desktop studio in a single static executable, with the androidforge-* crates published on crates.io to embed directly. No runtime, no interpreter, no cold-start tax on every agent call.</p>
     <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
       <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linejoin="round"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z" /></svg>
         <h3 class="mt-4 text-lg font-semibold">MCP-native</h3>
-        <p class="mt-2 text-sm text-fog leading-relaxed">249 tools over Model Context Protocol, plus a full 248-command CLI with identical semantics. Your coding agent observes and acts directly.</p>
+        <p class="mt-2 text-sm text-fog leading-relaxed">249 tools over Model Context Protocol, plus a full 248-command CLI with identical semantics — all in one static Rust binary. Your coding agent observes and acts directly.</p>
       </div>
       <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /></svg>
@@ -89,7 +91,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/download/
       <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.5" /><path d="M11 18.5h2" /></svg>
         <h3 class="mt-4 text-lg font-semibold">Emulators to phones</h3>
-        <p class="mt-2 text-sm text-fog leading-relaxed">Session lifecycle for AVDs and attached hardware, supervision with bounded auto-restart, snapshots, and remote ADB over LAN.</p>
+        <p class="mt-2 text-sm text-fog leading-relaxed">Native Rust session core: AVD and hardware lifecycle, supervision with bounded auto-restart, snapshots and remote ADB over LAN — compiled speed, zero runtime footprint.</p>
       </div>
     </div>
   </section>
@@ -99,18 +101,27 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/download/
       <div class="absolute -top-24 right-0 h-64 w-64 rounded-full bg-ember/15 blur-[100px] pointer-events-none"></div>
       <h2 class="text-3xl sm:text-4xl font-semibold tracking-tight">Forge your first session</h2>
       <p class="mt-3 text-fog max-w-xl">Grab the Windows installer, use Scoop, or build from crates.io — then connect your agent over MCP.</p>
-      <div class="mt-8 grid gap-4 lg:grid-cols-3">
-        <div class="rounded-xl bg-black/40 border border-white/10 p-4">
-          <p class="font-mono text-[11px] uppercase tracking-widest text-fog mb-2">Installer</p>
-          <a href={`${releaseBase}/androidforge-windows-x86_64-setup.exe`} class="font-mono text-sm text-ember-soft hover:text-ember break-all">androidforge-windows-x86_64-setup.exe</a>
+      <div class="mt-8 grid gap-4 md:grid-cols-3 items-stretch">
+        <div class="rounded-xl bg-black/40 border border-white/10 p-5 flex flex-col">
+          <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Windows installer</p>
+          <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Latest release, always. SHA-256 verified against SHA256SUMS.txt on the release page.</p>
+          <a href={`${releaseBase}/androidforge-windows-x86_64-setup.exe`} class="mt-4 inline-flex w-fit rounded-full bg-ember px-4 py-2 text-sm font-semibold text-ink hover:bg-ember-soft transition-colors">Download setup.exe</a>
         </div>
-        <div class="rounded-xl bg-black/40 border border-white/10 p-4 flex items-start justify-between gap-3">
-          <code class="font-mono text-sm text-cream/90">scoop install androidforge</code>
-          <button data-copy="scoop install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
+        <div class="rounded-xl bg-black/40 border border-white/10 p-5 flex flex-col">
+          <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Scoop</p>
+          <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Manifest ships in this repo. Updates flow through your usual <span class="font-mono text-cream/80">scoop update</span>.</p>
+          <div class="mt-4 flex items-center justify-between gap-3 rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
+            <code class="font-mono text-sm text-cream/90">scoop install androidforge</code>
+            <button data-copy="scoop install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
+          </div>
         </div>
-        <div class="rounded-xl bg-black/40 border border-white/10 p-4 flex items-start justify-between gap-3">
-          <code class="font-mono text-sm text-cream/90">cargo install androidforge</code>
-          <button data-copy="cargo install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
+        <div class="rounded-xl bg-black/40 border border-white/10 p-5 flex flex-col">
+          <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Cargo</p>
+          <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Builds the same binaries from crates.io — <span class="font-mono text-cream/80">androidforge</span> plus the embeddable <span class="font-mono text-cream/80">androidforge-*</span> crates.</p>
+          <div class="mt-4 flex items-center justify-between gap-3 rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
+            <code class="font-mono text-sm text-cream/90">cargo install androidforge</code>
+            <button data-copy="cargo install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
+          </div>
         </div>
       </div>
       <a href={`${base}docs/`} class="inline-flex mt-8 rounded-full bg-ember px-6 py-3 font-semibold text-ink hover:bg-ember-soft transition-colors">Read the getting-started guide</a>

@@ -23,12 +23,50 @@ const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL :
     <Footer />
     <script is:inline>
       (() => {
+        const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         const els = document.querySelectorAll('[data-reveal]');
-        if (!('IntersectionObserver' in window)) { els.forEach(e => e.classList.add('revealed')); return; }
-        const io = new IntersectionObserver(entries => {
-          entries.forEach(en => { if (en.isIntersecting) { en.target.classList.add('revealed'); io.unobserve(en.target); } });
-        }, { threshold: 0.12 });
-        els.forEach(e => io.observe(e));
+        els.forEach(e => { const d = e.getAttribute('data-delay'); if (d) e.style.transitionDelay = d + 'ms'; });
+        if (!reduced && 'IntersectionObserver' in window) {
+          const io = new IntersectionObserver(entries => {
+            entries.forEach(en => { if (en.isIntersecting) { en.target.classList.add('revealed'); io.unobserve(en.target); } });
+          }, { threshold: 0.12 });
+          els.forEach(e => io.observe(e));
+        } else {
+          els.forEach(e => e.classList.add('revealed'));
+        }
+        // Cursor-facing tilt on showcase phones and cards.
+        if (!reduced) {
+          document.querySelectorAll('[data-tilt]').forEach(el => {
+            const target = el;
+            target.addEventListener('mousemove', ev => {
+              const r = target.getBoundingClientRect();
+              const px = (ev.clientX - r.left) / r.width - 0.5;
+              const py = (ev.clientY - r.top) / r.height - 0.5;
+              target.style.transition = 'transform 0.12s ease-out';
+              target.style.transform = 'perspective(1000px) rotateY(' + (px * 16).toFixed(2) + 'deg) rotateX(' + (-py * 13).toFixed(2) + 'deg) translate(' + (px * 10).toFixed(1) + 'px,' + (py * 10).toFixed(1) + 'px) scale(1.04)';
+            });
+            target.addEventListener('mouseleave', () => {
+              target.style.transition = 'transform 0.7s cubic-bezier(0.22,1,0.36,1)';
+              target.style.transform = '';
+            });
+          });
+        }
+        // Docs scrollspy.
+        const spyLinks = document.querySelectorAll('[data-spy-link]');
+        if (spyLinks.length && 'IntersectionObserver' in window) {
+          const byId = {};
+          spyLinks.forEach(l => { byId[l.getAttribute('data-spy-link')] = l; });
+          const spy = new IntersectionObserver(entries => {
+            entries.forEach(en => {
+              if (en.isIntersecting) {
+                spyLinks.forEach(l => l.classList.remove('spy-active'));
+                const link = byId[en.target.id];
+                if (link) link.classList.add('spy-active');
+              }
+            });
+          }, { rootMargin: '-30% 0px -60% 0px' });
+          spyLinks.forEach(l => { const s = document.getElementById(l.getAttribute('data-spy-link')); if (s) spy.observe(s); });
+        }
       })();
     </script>
   </body>

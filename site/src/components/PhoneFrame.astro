@@ -2,6 +2,15 @@
 interface Props { src: string; alt: string; accent: string; class?: string; }
 const { src, alt, accent, class: cls = '' } = Astro.props;
 ---
-<div class={`device-frame ${cls}`} style={`--accent-glow: ${accent}40`}>
-  <img src={src} alt={alt} loading="lazy" decoding="async" />
+<div class={`phone-wrap tilt-perspective ${cls}`} data-tilt style={`--accent-glow: ${accent}59`}>
+  <div class="phone">
+    <div class="phone-btn phone-btn-power"></div>
+    <div class="phone-btn phone-btn-vol-up"></div>
+    <div class="phone-btn phone-btn-vol-down"></div>
+    <div class="phone-screen">
+      <img src={src} alt={alt} loading="lazy" decoding="async" />
+      <div class="phone-island"></div>
+      <div class="phone-glare"></div>
+    </div>
+  </div>
 </div>

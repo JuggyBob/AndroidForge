@@ -1,40 +1,48 @@
 ---
 import Base from '../../layouts/Base.astro';
-const base = import.meta.env.BASE_URL;
 const toc = [
   ['getting-started', 'Getting started'],
   ['sessions', 'Sessions & runs'],
   ['ui', 'UI automation'],
+  ['devices', 'Devices & capture'],
+  ['diagnostics', 'Diagnostics & reports'],
+  ['automation', 'Automation'],
   ['mcp', 'MCP & agents'],
   ['safety', 'Safety model'],
-  ['commands', 'Command map'],
+  ['troubleshooting', 'Troubleshooting'],
 ];
 ---
 <Base title="Documentation">
-  <div class="mx-auto max-w-7xl px-5 sm:px-8 pt-32 pb-10 grid gap-12 lg:grid-cols-[220px_1fr]">
+  <div class="mx-auto max-w-7xl px-5 sm:px-8 pt-32 pb-10 grid gap-12 lg:grid-cols-[240px_1fr]">
     <aside class="hidden lg:block">
-      <nav class="sticky top-24 space-y-1 text-sm">
-        <p class="font-mono text-xs tracking-widest uppercase text-fog mb-3">Documentation</p>
-        {toc.map(([id, label]) => (<a href={`#${id}`} class="block rounded-md px-3 py-1.5 text-fog hover:text-cream hover:bg-white/5 transition">{label}</a>))}
-        <a href="https://github.com/JuggyBob/AndroidForge" target="_blank" rel="noopener" class="block rounded-md px-3 py-1.5 text-fog hover:text-cream hover:bg-white/5 transition">GitHub repo ↗</a>
+      <nav class="sticky top-24 rounded-2xl border border-white/8 bg-white/[0.02] p-3 text-sm">
+        <p class="px-2 pb-2 font-mono text-[11px] tracking-widest uppercase text-fog">Documentation</p>
+        {toc.map(([id, label]) => (<a href={`#${id}`} data-spy-link={id} class="spy-link block rounded-r-md px-3 py-1.5 text-fog hover:text-cream">{label}</a>))}
+        <a href="https://github.com/JuggyBob/AndroidForge" target="_blank" rel="noopener" class="block rounded-r-md px-3 py-1.5 text-fog hover:text-cream spy-link">GitHub repo ↗</a>
       </nav>
     </aside>
-    <article class="max-w-3xl space-y-20 [&_h2]:text-3xl [&_h2]:font-semibold [&_h2]:tracking-tight [&_h3]:text-xl [&_h3]:font-semibold [&_p]:text-fog [&_p]:leading-relaxed [&_li]:text-fog [&_code]:font-mono [&_code]:text-cream/90 [&_code]:text-[0.9em] [&_pre]:rounded-xl [&_pre]:bg-black/50 [&_pre]:border [&_pre]:border-white/10 [&_pre]:p-4 [&_pre]:overflow-x-auto [&_pre]:font-mono [&_pre]:text-sm">
-      <header>
+    <article class="docs-body max-w-3xl space-y-20 [&_section]:space-y-4">
+      <header class="space-y-4">
         <p class="font-mono text-xs tracking-[0.25em] uppercase text-ember">Documentation</p>
-        <h1 class="mt-3 text-4xl sm:text-5xl font-semibold tracking-tight !text-cream">Getting started with AndroidForge</h1>
-        <p class="mt-4 !text-fog">Everything below works identically from the CLI and from the MCP server — pick whichever your workflow prefers.</p>
+        <h1 class="text-4xl sm:text-5xl font-semibold tracking-tight text-cream">Getting started with AndroidForge</h1>
+        <p>Everything below works identically from the CLI and from the MCP server — pick whichever your workflow prefers. One static Rust binary: no runtime, no dependencies to babysit.</p>
       </header>
 
       <section id="getting-started" class="scroll-mt-28 space-y-4">
         <h2>Install &amp; first session</h2>
-        <p>Install with the Windows setup executable from the <a class="text-ember-soft hover:text-ember" href="https://github.com/JuggyBob/AndroidForge/releases/tag/v1.3.0" target="_blank" rel="noopener">v1.3.0 release</a>, via Scoop, or from crates.io:</p>
-        <pre>{`scoop install androidforge
-cargo install androidforge`}</pre>
-        <p>Check your toolchain, then acquire a session. <code>ensure</code> is idempotent — it reuses a ready session or launches the AVD exactly once:</p>
+        <p>Three ways to install, all serving the same 1.3.0 binaries:</p>
+        <table>
+          <thead><tr><th>Method</th><th>Command / source</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td>Windows installer</td><td>setup.exe from the <a class="text-ember-soft hover:text-ember" href="https://github.com/JuggyBob/AndroidForge/releases/latest" target="_blank" rel="noopener">latest release</a></td><td>CLI + desktop app, Start-menu shortcuts, SHA-256 verified in CI</td></tr>
+            <tr><td>Scoop</td><td><code>scoop install androidforge</code></td><td>Manifest ships in this repo under <code>packaging/scoop</code></td></tr>
+            <tr><td>Cargo</td><td><code>cargo install androidforge</code></td><td>Also publishes the embeddable <code>androidforge-*</code> crates</td></tr>
+          </tbody>
+        </table>
+        <p>Verify the toolchain, then acquire a session. <code>ensure</code> is idempotent — it reuses a ready session or launches the AVD exactly once:</p>
         <pre>{`androidforge doctor
 androidforge session ensure --avd Pixel_9 --json`}</pre>
-        <p>From there the loop is observe → act → verify:</p>
+        <div class="callout"><p><strong>New here?</strong> Run the three-line loop below in a terminal, then wire your coding agent over MCP (see <a href="#mcp" class="text-ember-soft">MCP &amp; agents</a>) and let it drive.</p></div>
         <pre>{`androidforge ui observe --json
 androidforge ui tap --text "Continue"
 androidforge ui text "hello" --selector --class android.widget.EditText`}</pre>
@@ -42,26 +50,83 @@ androidforge ui text "hello" --selector --class android.widget.EditText`}</pre>
 
       <section id="sessions" class="scroll-mt-28 space-y-4">
         <h2>Sessions &amp; runs</h2>
-        <p>A <strong class="text-cream">session</strong> binds an owner and project to one device (emulator or attached hardware) with a device lock, heartbeat, and crash-safe supervision. Sessions survive CLI invocations, so agents and humans can share one emulator safely.</p>
-        <p>Mutating commands record steps into <strong class="text-cream">runs</strong> — durable, queryable reports with artifacts (<code>--run &lt;id&gt;</code> joins an existing run; otherwise an implicit run is created). Background work goes through <code>job start</code>, which detaches builds, tests, recordings and logcat captures with persisted records and redacted logs.</p>
+        <p>A <strong>session</strong> binds an owner and project to one device — emulator or attached hardware — with a device lock, heartbeat, and crash-safe supervision. Sessions survive CLI invocations, so agents and humans can share one emulator safely.</p>
+        <table>
+          <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+          <tbody>
+            <tr><td><code>session ensure</code></td><td>Reuse a ready session or launch once (--avd or --serial, never both)</td></tr>
+            <tr><td><code>session start / attach / claim</code></td><td>Explicit lifecycle control; claim takes over a held device</td></tr>
+            <tr><td><code>session status --watch</code></td><td>Supervision stream with bounded --auto-restart for dead emulators</td></tr>
+            <tr><td><code>session stop / restart / release</code></td><td>Stop the emulator, restart in place, or release the lock</td></tr>
+            <tr><td><code>session gc --reclaim [--stop]</code></td><td>Reap stale sessions (preview with --dry-run first)</td></tr>
+          </tbody>
+        </table>
+        <p>Mutating commands record steps into <strong>runs</strong> — durable, queryable reports with artifacts. <code>--run &lt;id&gt;</code> joins an existing run; otherwise an implicit run is created. Background work goes through <code>job start</code> with persisted records, redacted logs, heartbeat reconciliation and two-phase cancellation.</p>
         <pre>{`androidforge job start --kind test -- androidforge agent test --apk app.apk --install
-androidforge job status &lt;job-id&gt;
-androidforge report explain &lt;run-id&gt;`}</pre>
+androidforge job status <job-id>
+androidforge report explain <run-id>`}</pre>
       </section>
 
       <section id="ui" class="scroll-mt-28 space-y-4">
         <h2>UI automation</h2>
-        <p>Selectors match text, content-desc, resource-id, class, role and relative geometry (<code>--within</code>, <code>--above</code>, <code>--region</code>), with exact-match ambiguity failing closed instead of guessing. References from an observation are re-validated by identity before every action.</p>
-        <p>Taps are <strong class="text-cream">occlusion-aware</strong>: if a later element covers the tap centre, the tap is refused and the covering element is reported. Password fields are masked in nodes, receipts and reports, and text entry verifies the focused field before — and after — typing.</p>
+        <p>Selectors compose freely. String conditions accept exact values; ambiguous matches fail closed instead of guessing:</p>
+        <table>
+          <thead><tr><th>Condition</th><th>Matches</th></tr></thead>
+          <tbody>
+            <tr><td><code>--text / --text-contains</code></td><td>Node text (exact / substring)</td></tr>
+            <tr><td><code>--content-desc</code></td><td>Accessibility description</td></tr>
+            <tr><td><code>--resource-id / --class / --role</code></td><td>Resource id, widget class, semantic role</td></tr>
+            <tr><td><code>--text-regex</code></td><td>Regex over text <em>and</em> content-desc</td></tr>
+            <tr><td><code>--region x1,y1,x2,y2</code></td><td>Centre inside the pixel region</td></tr>
+            <tr><td><code>--within / --above / --below / --left-of / --right-of</code></td><td>Relative to a uniquely-matched reference</td></tr>
+            <tr><td><code>--clickable / --enabled / --focused / --scrollable / --checked / --visible</code></td><td>State flags</td></tr>
+          </tbody>
+        </table>
+        <p>Element references (<code>--ref</code>, <code>--expect-token</code>) are re-validated by full identity before every action — a moved or redesigned element refuses instead of tapping the wrong thing.</p>
+        <h3>Occlusion &amp; passwords</h3>
+        <p>Taps are occlusion-aware: if a later element covers the tap centre, the tap is refused and the covering element is reported (dismiss it, then retry). Password fields are masked in nodes, receipts and reports — including in a11y audits and typed-text results — and clearing a password field always over-deletes instead of trusting its masked empty text.</p>
         <pre>{`androidforge ui observe --json
 androidforge ui tap --ref el-7f3a
-androidforge ui flow --steps '[{"tap":{"text":"Continue"}}]'
-androidforge capture screenshot --output shot.png`}</pre>
+androidforge ui text "hunter2" --selector --resource-id com.example:id/password --clear
+androidforge ui flow --steps '[{"tap":{"text":"Continue"}},{"wait":{"text":"Ready"}}]'`}</pre>
+      </section>
+
+      <section id="devices" class="scroll-mt-28 space-y-4">
+        <h2>Devices &amp; capture</h2>
+        <p>Device preparation (settings, night mode, locale, network profiles) is recorded per session and restored on teardown. Capture covers screenshots (full-frame and per-element), screen recording with frame extraction, and the device mutators below — all honour <code>--dry-run</code> and verify by read-back instead of trusting exit codes.</p>
+        <pre>{`androidforge devices list
+androidforge devices prepare --night-mode on
+androidforge devices sensors acceleration 0:0:9.8
+androidforge devices clock show
+androidforge capture screenshot
+androidforge capture record extract-frames --fps 2 --max-frames 60`}</pre>
+        <div class="callout"><p><strong>Remote ADB:</strong> point AndroidForge at a LAN ADB server with <code>--adb-host</code> / <code>--adb-port</code> (or env vars). Loopback/LAN endpoints only — public and wildcard addresses are refused at validation, including on deserialization.</p></div>
+      </section>
+
+      <section id="diagnostics" class="scroll-mt-28 space-y-4">
+        <h2>Diagnostics &amp; reports</h2>
+        <p>Logcat tooling is built for the crash case: PIDs are captured before the dump and crashed PIDs are harvested from it, capture stop refuses to rewrite under a live writer, and delta polling anchors on content (<code>next_cursor_hash</code>) so ring-buffer rotation never silently eats lines.</p>
+        <pre>{`androidforge diagnostics collect --full
+androidforge diagnostics crashes --package com.example
+androidforge diagnostics logcat poll --cursor-hash <hash>
+androidforge diagnostics frames --package com.example`}</pre>
+        <p>Output envelopes always carry the configured redactor for stdout, while artifacts are redacted at write time — peek, poll, query, watch and inspect included. <code>report export</code> produces a privacy-safe bundle (secret/path/serial scrubbing with a residue refusal), and <code>report explain</code> turns a failed run into a structured diagnosis with recurrence history.</p>
+      </section>
+
+      <section id="automation" class="scroll-mt-28 space-y-4">
+        <h2>Automation</h2>
+        <p>Fixtures seed and reset app state, conformance flows assert expected outcomes (including expected failures — infrastructure errors never count as expected), scenarios repeat step lists with flake classification, and hooks trigger broadcasts, deep links, shell commands and instrumentation runs with postcondition verification.</p>
+        <pre>{`androidforge fixture run smoke
+androidforge scenario run scenario.toml --repeat 3
+androidforge test instrumentation com.example.test/androidx.test.runner.AndroidJUnitRunner
+androidforge agent test --apk app.apk --install --avd Pixel_9
+androidforge agent matrix --avd Pixel_8 --avd Pixel_9 --apk app.apk`}</pre>
+        <p>Every app in the showcase below ships AndroidForge fixtures/conformance in its repo — copy the pattern: adapter <code>project.toml</code>, a smoke fixture, and a release-smoke conformance flow is usually a day's work.</p>
       </section>
 
       <section id="mcp" class="scroll-mt-28 space-y-4">
         <h2>MCP &amp; agents</h2>
-        <p>The built-in MCP server exposes 249 tools (curated + generated from the same 248-command catalog) over stdio. Point any MCP-capable coding agent at it:</p>
+        <p>The built-in MCP server exposes 249 tools — curated tools plus generated wrappers for the full 248-command catalog — over stdio. Point any MCP-capable coding agent at it:</p>
         <pre>{`{
   "mcpServers": {
     "androidforge": {
@@ -70,28 +135,39 @@ androidforge capture screenshot --output shot.png`}</pre>
     }
   }
 }`}</pre>
-        <p>Tools enforce their advertised required arguments — an omitted <code>session</code> is an error, never a silent fallback to whatever session happens to be ambient. Mutating tools require <code>confirm=true</code> (or <code>dry_run=true</code>); physical-device consent is forwarded only on UI-input surfaces, never by app/scenario tools.</p>
+        <p>Tools enforce their advertised required arguments: an omitted <code>session</code> is an error, never a silent fallback to the ambient session. Mutating tools require <code>confirm=true</code> (or <code>dry_run=true</code> for a faithful preview), screenshots can return inline as images, and physical-device consent flags are forwarded only on UI-input surfaces — app, scenario and fixture tools keep their own gates.</p>
+        <div class="callout"><p><strong>Catalog first:</strong> <code>androidforge tools catalog --json</code> and <code>androidforge tools schema --format mcp --json</code> always reflect the exact binary you are running — generate agent prompts from them instead of hardcoding.</p></div>
       </section>
 
       <section id="safety" class="scroll-mt-28 space-y-4">
         <h2>Safety model</h2>
+        <p>Physical devices are production. Consent is scoped per risk — granting one never grants another:</p>
+        <table>
+          <thead><tr><th>Flag</th><th>Covers</th></tr></thead>
+          <tbody>
+            <tr><td><code>--allow-physical-data</code></td><td>App-private data: push/pull, backup, clear, seed</td></tr>
+            <tr><td><code>--allow-physical-app-control</code></td><td>Launch, broadcast, service, force-stop</td></tr>
+            <tr><td><code>--allow-physical-install</code></td><td>Install / uninstall</td></tr>
+            <tr><td><code>--allow-physical-input</code></td><td>Tap, text, keys, gestures</td></tr>
+            <tr><td><code>--allow-physical-network</code></td><td>Airplane, proxy, network profiles</td></tr>
+            <tr><td><code>--allow-physical-mutation</code></td><td>Master switch for all scopes</td></tr>
+          </tbody>
+        </table>
         <ul class="list-disc pl-5 space-y-2">
-          <li><strong class="text-cream">Scoped physical consent:</strong> mutating a real phone needs the matching <code>--allow-physical-*</code> flag (or the master flag). One scope never grants another.</li>
-          <li><strong class="text-cream">Dry-run first:</strong> <code>--dry-run</code> previews mutations without dispatching them — including device commands like clock and clipboard.</li>
-          <li><strong class="text-cream">Redaction by default:</strong> tokens, passwords, pairing codes, auth headers, serials and host paths are scrubbed from output, receipts and exports.</li>
-          <li><strong class="text-cream">Privacy-safe export:</strong> <code>report export</code> sanitizes a run for sharing and refuses to write while any suspected secret remains.</li>
-          <li><strong class="text-cream">No silent retries:</strong> stale element references, changed identities and ambiguous selectors fail closed with next-step suggestions.</li>
+          <li><strong>Dry-run first</strong> — previews never dispatch, including device mutators like clock and clipboard.</li>
+          <li><strong>Redaction by default</strong> — tokens, passwords, pairing codes, auth headers, serials and host paths are scrubbed from envelopes, receipts and exports.</li>
+          <li><strong>Fail closed</strong> — stale references, ambiguous selectors, obscured targets and unverifiable kills are errors with next-step suggestions, never silent fallbacks.</li>
         </ul>
       </section>
 
-      <section id="commands" class="scroll-mt-28 space-y-4">
-        <h2>Command map</h2>
-        <p>248 commands across sessions, devices, apps, UI, capture, diagnostics, automation (fixtures, conformance, scenarios, hooks, Maestro, instrumentation), reports and jobs. The full machine-readable catalog is always available from the binary itself:</p>
-        <pre>{`androidforge tools catalog --json
-androidforge tools schema --format mcp --json
-androidforge schema list`}</pre>
-        <p>Every command accepts <code>--json</code>, <code>--jsonl</code> for streaming commands, compact/brief output profiles, field filtering, and <code>--echo-commands</code> for a faithful record of what ran.</p>
-        <p>Start with <code>androidforge doctor</code> when anything looks off — it verifies toolchain, devices, sessions and remote ADB in one pass.</p>
+      <section id="troubleshooting" class="scroll-mt-28 space-y-4">
+        <h2>Troubleshooting</h2>
+        <pre>{`androidforge doctor
+androidforge doctor --capacity
+androidforge doctor fix --plan
+androidforge session gc --reclaim --dry-run`}</pre>
+        <p><code>doctor</code> verifies toolchain probes (a present-but-unspawnable binary is degraded, not "available"), devices, sessions and remote ADB — blocking failures set a failing exit code. <code>doctor fix --plan</code> prints the repair commands without running them. If a session ever looks wedged, preview GC with <code>--dry-run</code> before reclaiming; stale heartbeats are annotated, never silently stolen.</p>
+        <p>Every command accepts <code>--json</code> (and <code>--jsonl</code> where streaming), compact/brief output profiles, and <code>--echo-commands</code> for a faithful record of exactly what executed — on success and on failure alike.</p>
       </section>
     </article>
   </div>
