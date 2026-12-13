@@ -1,0 +1,54 @@
+import { useEffect, useState } from 'react';
+
+const LINES: { text: string; kind: 'cmd' | 'ok' | 'meta' }[] = [
+  { text: 'androidforge session ensure --avd Pixel_9', kind: 'cmd' },
+  { text: 'ses-9f3c ready · emulator-5554 · boot verified', kind: 'ok' },
+  { text: 'androidforge ui observe --json', kind: 'cmd' },
+  { text: '47 actionable elements · occlusion checked', kind: 'meta' },
+  { text: 'androidforge agent test --apk app.apk --install', kind: 'cmd' },
+  { text: 'install → fixture → conformance · all green', kind: 'ok' },
+  { text: 'androidforge mcp serve', kind: 'cmd' },
+  { text: '249 MCP tools exposed to your coding agent', kind: 'meta' },
+];
+
+export default function TerminalHero() {
+  const [count, setCount] = useState(0);
+  const [typed, setTyped] = useState('');
+  useEffect(() => {
+    const line = LINES[count % LINES.length];
+    if (!line) return;
+    if (line.kind !== 'cmd') {
+      const t = window.setTimeout(() => setCount(c => c + 1), 650);
+      return () => window.clearTimeout(t);
+    }
+    if (typed.length < line.text.length) {
+      const t = window.setTimeout(() => setTyped(line.text.slice(0, typed.length + 1)), 26);
+      return () => window.clearTimeout(t);
+    }
+    const t = window.setTimeout(() => { setTyped(''); setCount(c => c + 1); }, 500);
+    return () => window.clearTimeout(t);
+  }, [count, typed]);
+  const shown = [...LINES.slice(0, count % LINES.length)];
+  const current = LINES[count % LINES.length];
+  return (
+    <div className="rounded-2xl border border-white/10 bg-panel/90 shadow-[0_40px_120px_-30px_rgba(255,106,43,0.25)] overflow-hidden">
+      <div className="flex items-center gap-2 px-4 py-3 border-b border-white/5 bg-white/[0.02]">
+        <span className="h-3 w-3 rounded-full bg-[#ff5f57]" />
+        <span className="h-3 w-3 rounded-full bg-[#febc2e]" />
+        <span className="h-3 w-3 rounded-full bg-[#28c840]" />
+        <span className="ml-3 font-mono text-xs text-fog">androidforge — zsh</span>
+      </div>
+      <div className="p-5 font-mono text-[13px] leading-6 min-h-[280px]">
+        {shown.map((l, i) => (
+          <div key={i} className={l.kind === 'cmd' ? 'text-cream' : l.kind === 'ok' ? 'text-emerald-400' : 'text-fog'}>
+            {l.kind === 'cmd' ? <span className="text-ember">$ </span> : <span className="opacity-60">→ </span>}
+            {l.text}
+          </div>
+        ))}
+        {current && current.kind === 'cmd' && (
+          <div className="text-cream"><span className="text-ember">$ </span>{typed}<span className="cursor-blink text-ember">▍</span></div>
+        )}
+      </div>
+    </div>
+  );
+}

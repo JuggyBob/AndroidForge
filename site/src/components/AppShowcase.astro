@@ -1,0 +1,38 @@
+---
+import PhoneFrame from './PhoneFrame.astro';
+import type { ForgeApp } from '../data/apps';
+interface Props { app: ForgeApp; index: number; }
+const { app, index } = Astro.props;
+const base = import.meta.env.BASE_URL;
+const flip = index % 2 === 1;
+const shot = (file: string) => `${base}apps/${app.slug}/${file}`;
+---
+<section id={`app-${app.slug}`} class="scroll-mt-28 py-14 sm:py-20" data-reveal>
+  <div class="grid items-center gap-10 lg:grid-cols-2 lg:gap-16">
+    <div class={flip ? 'lg:order-2' : ''}>
+      <p class="font-mono text-xs tracking-[0.25em] uppercase" style={`color: ${app.accent}`}>Built with AndroidForge</p>
+      <h3 class="mt-3 text-4xl sm:text-5xl font-semibold tracking-tight">{app.name}</h3>
+      <p class="mt-2 text-lg" style={`color: ${app.accent}`}>{app.tagline}</p>
+      <p class="mt-4 text-fog leading-relaxed max-w-xl">{app.description}</p>
+      <ul class="mt-6 space-y-2.5">
+        {app.forgeUsage.map(u => (
+          <li class="flex gap-2.5 text-sm text-cream/85">
+            <svg class="mt-0.5 shrink-0" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 8.5 6 12 13.5 4" stroke={app.accent} stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            <span>{u}</span>
+          </li>
+        ))}
+      </ul>
+      <div class="mt-8 flex flex-wrap gap-3">
+        <a href={app.repoUrl} target="_blank" rel="noopener" class="rounded-full border border-white/15 px-5 py-2.5 text-sm font-medium hover:border-white/40 hover:bg-white/5 transition">View on GitHub</a>
+      </div>
+    </div>
+    <div class={flip ? 'lg:order-1' : ''}>
+      <div class="flex items-start justify-center gap-4">
+        <PhoneFrame src={shot(app.screenshots[0])} alt={`${app.name} screenshot`} accent={app.accent} class="w-[62%] max-w-[300px] tilt" />
+        <div class="flex flex-col gap-4 w-[34%] max-w-[170px] pt-10">
+          {app.screenshots.slice(1).map(s => <PhoneFrame src={shot(s)} alt={`${app.name} screenshot`} accent={app.accent} />)}
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

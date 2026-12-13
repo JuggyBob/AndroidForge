@@ -1,0 +1,35 @@
+---
+import '../styles/global.css';
+import Nav from '../components/Nav.astro';
+import Footer from '../components/Footer.astro';
+interface Props { title: string; description?: string; }
+const { title, description = 'AndroidForge — Android test automation for developers and AI agents. 248 commands, 249 MCP tools, one CLI.' } = Astro.props;
+const base = import.meta.env.BASE_URL;
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title} — AndroidForge</title>
+    <meta name="description" content={description} />
+    <link rel="icon" href={`${base}favicon.svg`} type="image/svg+xml" />
+  </head>
+  <body class="bg-ink text-cream min-h-screen flex flex-col">
+    <Nav />
+    <main class="flex-1 w-full">
+      <slot />
+    </main>
+    <Footer />
+    <script is:inline>
+      (() => {
+        const els = document.querySelectorAll('[data-reveal]');
+        if (!('IntersectionObserver' in window)) { els.forEach(e => e.classList.add('revealed')); return; }
+        const io = new IntersectionObserver(entries => {
+          entries.forEach(en => { if (en.isIntersecting) { en.target.classList.add('revealed'); io.unobserve(en.target); } });
+        }, { threshold: 0.12 });
+        els.forEach(e => io.observe(e));
+      })();
+    </script>
+  </body>
+</html>

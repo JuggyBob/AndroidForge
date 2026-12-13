@@ -1,0 +1,128 @@
+---
+import Base from '../layouts/Base.astro';
+import TerminalHero from '../components/TerminalHero';
+import AppShowcase from '../components/AppShowcase.astro';
+import { apps } from '../data/apps';
+const base = import.meta.env.BASE_URL;
+const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/download/v1.3.0';
+---
+<Base title="AndroidForge — Android test automation for humans and AI agents">
+  <section class="relative overflow-hidden pt-36 pb-16 sm:pt-44">
+    <div class="grid-bg absolute inset-0"></div>
+    <div class="absolute -top-40 left-1/2 -translate-x-1/2 h-[480px] w-[820px] rounded-full bg-ember/15 blur-[140px] pointer-events-none"></div>
+    <div class="noise absolute inset-0 pointer-events-none"></div>
+    <div class="relative mx-auto max-w-7xl px-5 sm:px-8 grid lg:grid-cols-2 gap-14 items-center">
+      <div>
+        <p class="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 font-mono text-xs text-fog">
+          <span class="h-1.5 w-1.5 rounded-full bg-ember"></span> v1.3.0 · 248 commands · 249 MCP tools
+        </p>
+        <h1 class="mt-6 text-5xl sm:text-6xl xl:text-7xl font-semibold tracking-tight leading-[1.02]">
+          Android testing,<br />
+          <span class="bg-gradient-to-r from-ember via-ember-soft to-amber-200 bg-clip-text text-transparent text-glow">forged for agents.</span>
+        </h1>
+        <p class="mt-6 text-lg text-fog leading-relaxed max-w-xl">
+          AndroidForge is the CLI, MCP server and desktop studio for driving real devices and emulators — observe the UI, tap, type, record, and prove every step with evidence. It is the toolchain behind the apps below.
+        </p>
+        <div class="mt-8 flex flex-wrap gap-3">
+          <a href={`${releaseBase}/androidforge-windows-x86_64-setup.exe`} class="rounded-full bg-ember px-6 py-3 font-semibold text-ink hover:bg-ember-soft transition-colors">Download for Windows</a>
+          <a href={`${base}docs/`} class="rounded-full border border-white/15 px-6 py-3 font-medium hover:bg-white/5 hover:border-white/30 transition">Read the docs</a>
+        </div>
+        <div class="mt-10 grid grid-cols-4 gap-4 max-w-lg">
+          {[['248','commands'],['249','MCP tools'],['41','schemas'],['5','apps shipped']].map(([n,l]) => (
+            <div>
+              <p class="font-mono text-2xl sm:text-3xl text-cream">{n}</p>
+              <p class="font-mono text-[11px] uppercase tracking-widest text-fog mt-1">{l}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div class="float-slow">
+        <TerminalHero client:load />
+      </div>
+    </div>
+    <div class="relative mx-auto max-w-7xl px-5 sm:px-8 mt-16">
+      <p class="font-mono text-xs tracking-[0.25em] uppercase text-fog text-center">Powering real apps — built with AndroidForge</p>
+      <div class="mt-5 flex flex-wrap justify-center gap-x-8 gap-y-3 text-lg font-medium text-cream/70">
+        {apps.map(a => <a href={`#app-${a.slug}`} class="hover:text-cream transition-colors">{a.name}</a>)}
+      </div>
+    </div>
+  </section>
+
+  <div class="mx-auto max-w-7xl px-5 sm:px-8">
+    <div class="border-t border-white/5 pt-4">
+      <p class="font-mono text-xs tracking-[0.25em] uppercase text-ember" data-reveal>Showcase</p>
+      <h2 class="mt-3 text-4xl sm:text-5xl font-semibold tracking-tight" data-reveal>Built with AndroidForge</h2>
+      <p class="mt-4 text-fog max-w-2xl leading-relaxed" data-reveal>Five production Android apps, each developed and device-verified with AndroidForge — fixtures, conformance flows, hooks and matrix runs included. Their agents didn't just use the toolchain; they left twelve filed issues that made it harder.</p>
+    </div>
+    {apps.map((app, i) => <AppShowcase app={app} index={i} />)}
+  </div>
+
+  <section id="features" class="scroll-mt-28 mx-auto max-w-7xl px-5 sm:px-8 pt-10 pb-4">
+    <p class="font-mono text-xs tracking-[0.25em] uppercase text-ember" data-reveal>Under the hood</p>
+    <h2 class="mt-3 text-4xl sm:text-5xl font-semibold tracking-tight" data-reveal>Everything an agent needs<br class="hidden sm:block" /> to drive Android</h2>
+    <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linejoin="round"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z" /></svg>
+        <h3 class="mt-4 text-lg font-semibold">MCP-native</h3>
+        <p class="mt-2 text-sm text-fog leading-relaxed">249 tools over Model Context Protocol, plus a full 248-command CLI with identical semantics. Your coding agent observes and acts directly.</p>
+      </div>
+      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /></svg>
+        <h3 class="mt-4 text-lg font-semibold">Occlusion-aware UI</h3>
+        <p class="mt-2 text-sm text-fog leading-relaxed">Taps fail closed when a later element covers the tap centre, and password fields stay masked in every observation, receipt and report.</p>
+      </div>
+      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg>
+        <h3 class="mt-4 text-lg font-semibold">Durable jobs &amp; runs</h3>
+        <p class="mt-2 text-sm text-fog leading-relaxed">Background builds and tests with persisted records, heartbeats and cancellation; every run keeps a queryable report with artifacts.</p>
+      </div>
+      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><path d="M12 3l7 3v5c0 5-3.5 8-7 10-3.5-2-7-5-7-10V6l7-3z" /><path d="M9 12l2 2 4-4" /></svg>
+        <h3 class="mt-4 text-lg font-semibold">Safety by default</h3>
+        <p class="mt-2 text-sm text-fog leading-relaxed">Physical devices need scoped consent flags, secrets are redacted everywhere, and privacy-safe export refuses to write while residue remains.</p>
+      </div>
+      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4" width="18" height="14" rx="2" /><path d="M3 15l5-5 4 4 3-3 6 6" /><circle cx="9" cy="8" r="1.6" /></svg>
+        <h3 class="mt-4 text-lg font-semibold">Evidence everywhere</h3>
+        <p class="mt-2 text-sm text-fog leading-relaxed">Screenshots, hierarchy dumps, logcat, framestats and failure bundles attach to runs automatically — proof, not vibes.</p>
+      </div>
+      <div class="glass rounded-2xl p-6 hover:border-ember/40 transition-colors" data-reveal>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ff6a2b" stroke-width="1.8" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.5" /><path d="M11 18.5h2" /></svg>
+        <h3 class="mt-4 text-lg font-semibold">Emulators to phones</h3>
+        <p class="mt-2 text-sm text-fog leading-relaxed">Session lifecycle for AVDs and attached hardware, supervision with bounded auto-restart, snapshots, and remote ADB over LAN.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="install" class="scroll-mt-28 mx-auto max-w-7xl px-5 sm:px-8 pt-20">
+    <div class="glass rounded-3xl p-8 sm:p-12 relative overflow-hidden" data-reveal>
+      <div class="absolute -top-24 right-0 h-64 w-64 rounded-full bg-ember/15 blur-[100px] pointer-events-none"></div>
+      <h2 class="text-3xl sm:text-4xl font-semibold tracking-tight">Forge your first session</h2>
+      <p class="mt-3 text-fog max-w-xl">Grab the Windows installer, use Scoop, or build from crates.io — then connect your agent over MCP.</p>
+      <div class="mt-8 grid gap-4 lg:grid-cols-3">
+        <div class="rounded-xl bg-black/40 border border-white/10 p-4">
+          <p class="font-mono text-[11px] uppercase tracking-widest text-fog mb-2">Installer</p>
+          <a href={`${releaseBase}/androidforge-windows-x86_64-setup.exe`} class="font-mono text-sm text-ember-soft hover:text-ember break-all">androidforge-windows-x86_64-setup.exe</a>
+        </div>
+        <div class="rounded-xl bg-black/40 border border-white/10 p-4 flex items-start justify-between gap-3">
+          <code class="font-mono text-sm text-cream/90">scoop install androidforge</code>
+          <button data-copy="scoop install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
+        </div>
+        <div class="rounded-xl bg-black/40 border border-white/10 p-4 flex items-start justify-between gap-3">
+          <code class="font-mono text-sm text-cream/90">cargo install androidforge</code>
+          <button data-copy="cargo install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
+        </div>
+      </div>
+      <a href={`${base}docs/`} class="inline-flex mt-8 rounded-full bg-ember px-6 py-3 font-semibold text-ink hover:bg-ember-soft transition-colors">Read the getting-started guide</a>
+    </div>
+  </section>
+  <script is:inline>
+    document.querySelectorAll('[data-copy]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        navigator.clipboard.writeText(btn.getAttribute('data-copy') || '');
+        const old = btn.textContent; btn.textContent = 'copied';
+        setTimeout(() => { btn.textContent = old; }, 1600);
+      });
+    });
+  </script>
+</Base>
