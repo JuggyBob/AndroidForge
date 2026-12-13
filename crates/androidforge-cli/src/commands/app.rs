@@ -2313,13 +2313,9 @@ pub(crate) async fn launch_request(
                     .map(|pid| format!(" pid={pid}"))
                     .unwrap_or_default()
             );
-            Ok(success(
-                "app.launch",
-                serde_json::to_value(&result)?,
-                human,
-            )
-            .with_optional_session(session_id(session.as_ref()))
-            .with_device(device.serial.clone()))
+            Ok(success("app.launch", serde_json::to_value(&result)?, human)
+                .with_optional_session(session_id(session.as_ref()))
+                .with_device(device.serial.clone()))
         },
     )
     .await
