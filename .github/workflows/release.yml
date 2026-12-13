@@ -241,7 +241,7 @@ jobs:
             $checked++
           }
           foreach ($asset in $release.assets) {
-            if (-not $sums.ContainsKey($asset.name) -and $asset.name -notlike 'androidforge-screenshots-*') {
+            if (-not $sums.ContainsKey($asset.name) -and $asset.name -ne 'SHA256SUMS.txt' -and $asset.name -notlike 'androidforge-screenshots-*') {
               throw "unexpected published asset $($asset.name) is not listed in SHA256SUMS.txt"
             }
           }
