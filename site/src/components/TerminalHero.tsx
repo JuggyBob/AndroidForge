@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 const LINES: { text: string; kind: 'cmd' | 'ok' | 'meta' }[] = [
   { text: 'androidforge session ensure --avd Pixel_9', kind: 'cmd' },
@@ -12,9 +12,11 @@ const LINES: { text: string; kind: 'cmd' | 'ok' | 'meta' }[] = [
 ];
 
 export default function TerminalHero() {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const [count, setCount] = useState(0);
   const [typed, setTyped] = useState('');
   useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
     const line = LINES[count % LINES.length];
     if (!line) return;
     if (line.kind !== 'cmd') {
@@ -38,7 +40,7 @@ export default function TerminalHero() {
         <span className="h-3 w-3 rounded-full bg-[#28c840]" />
         <span className="ml-3 font-mono text-xs text-fog">androidforge — zsh</span>
       </div>
-      <div className="p-4 sm:p-6 font-mono text-[12px] sm:text-sm leading-6 sm:leading-7 min-h-[300px] sm:min-h-[340px] overflow-x-auto">
+      <div ref={scrollRef} className="p-4 sm:p-6 font-mono text-[12px] sm:text-sm leading-6 sm:leading-7 min-h-[300px] sm:min-h-[340px] overflow-x-auto">
         {shown.map((l, i) => (
           <div key={i} className={(l.kind === 'cmd' ? 'text-cream' : l.kind === 'ok' ? 'text-emerald-400' : 'text-fog') + ' whitespace-nowrap'}>
             {l.kind === 'cmd' ? <span className="text-ember">$ </span> : <span className="opacity-60">→ </span>}

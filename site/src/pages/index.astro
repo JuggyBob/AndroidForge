@@ -14,11 +14,11 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
     <div class="absolute top-64 -right-32 h-96 w-96 rounded-full bg-amber-500/10 blur-[120px] pointer-events-none"></div>
     <div class="noise absolute inset-0 pointer-events-none"></div>
     <div class="relative mx-auto max-w-7xl px-5 sm:px-8 grid lg:grid-cols-12 gap-14 items-center">
-      <div class="lg:col-span-5">
+      <div class="lg:col-span-5 min-w-0">
         <p class="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 font-mono text-xs text-fog">
           <span class="h-1.5 w-1.5 rounded-full bg-ember"></span> v1.3.0 · 248 commands · 249 MCP tools
         </p>
-        <h1 class="mt-6 text-5xl sm:text-6xl xl:text-7xl font-semibold tracking-tight leading-[1.02]">
+        <h1 class="mt-6 text-[2.55rem] sm:text-6xl xl:text-7xl font-semibold tracking-tight leading-[1.05] sm:leading-[1.02]">
           Android testing,<br />
           <span class="bg-gradient-to-r from-ember via-ember-soft to-amber-200 bg-clip-text text-transparent text-glow">forged for agents.</span>
         </h1>
@@ -38,7 +38,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
           ))}
         </div>
       </div>
-      <div class="lg:col-span-7 tilt-perspective" data-tilt>
+      <div class="lg:col-span-7 min-w-0 tilt-perspective" data-tilt>
         <TerminalHero client:load />
       </div>
     </div>
@@ -112,7 +112,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
           <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Scoop</p>
           <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Manifest ships in this repo. Updates flow through your usual <span class="font-mono text-cream/80">scoop update</span>.</p>
           <div class="mt-4 flex items-center justify-between gap-3 rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
-            <code class="font-mono text-sm text-cream/90">scoop install androidforge</code>
+            <code class="font-mono text-sm text-cream/90 truncate min-w-0">scoop install androidforge</code>
             <button data-copy="scoop install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
           </div>
         </div>
@@ -120,7 +120,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
           <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Cargo</p>
           <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Builds the same binaries from crates.io — <span class="font-mono text-cream/80">androidforge</span> plus the embeddable <span class="font-mono text-cream/80">androidforge-*</span> crates.</p>
           <div class="mt-4 flex items-center justify-between gap-3 rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
-            <code class="font-mono text-sm text-cream/90">cargo install androidforge</code>
+            <code class="font-mono text-sm text-cream/90 truncate min-w-0">cargo install androidforge</code>
             <button data-copy="cargo install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
           </div>
         </div>
