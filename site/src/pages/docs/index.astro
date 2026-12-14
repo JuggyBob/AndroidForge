@@ -14,6 +14,9 @@ const toc = [
 ---
 <Base title="Documentation">
   <div class="mx-auto max-w-7xl px-5 sm:px-8 pt-32 pb-10 grid gap-12 lg:grid-cols-[240px_1fr]">
+    <nav class="lg:hidden flex gap-2 overflow-x-auto pb-1 -mx-5 px-5" aria-label="Documentation sections">
+      {toc.map(([id, label]) => (<a href={'#' + id} class="shrink-0 rounded-full border border-white/12 bg-white/[0.03] px-3.5 py-1.5 text-sm text-fog hover:text-cream whitespace-nowrap">{label}</a>))}
+    </nav>
     <aside class="hidden lg:block">
       <nav class="sticky top-24 rounded-2xl border border-white/8 bg-white/[0.02] p-3 text-sm">
         <p class="px-2 pb-2 font-mono text-[11px] tracking-widest uppercase text-fog">Documentation</p>
@@ -31,14 +34,14 @@ const toc = [
       <section id="getting-started" class="scroll-mt-28 space-y-4">
         <h2>Install &amp; first session</h2>
         <p>Three ways to install, all serving the same 1.3.0 binaries:</p>
-        <table>
+        <div class="overflow-x-auto rounded-xl border border-white/8"><table>
           <thead><tr><th>Method</th><th>Command / source</th><th>Notes</th></tr></thead>
           <tbody>
             <tr><td>Windows installer</td><td>setup.exe from the <a class="text-ember-soft hover:text-ember" href="https://github.com/JuggyBob/AndroidForge/releases/latest" target="_blank" rel="noopener">latest release</a></td><td>CLI + desktop app, Start-menu shortcuts, SHA-256 verified in CI</td></tr>
             <tr><td>Scoop</td><td><code>scoop install androidforge</code></td><td>Manifest ships in this repo under <code>packaging/scoop</code></td></tr>
             <tr><td>Cargo</td><td><code>cargo install androidforge</code></td><td>Also publishes the embeddable <code>androidforge-*</code> crates</td></tr>
           </tbody>
-        </table>
+        </table></div>
         <p>Verify the toolchain, then acquire a session. <code>ensure</code> is idempotent — it reuses a ready session or launches the AVD exactly once:</p>
         <pre>{`androidforge doctor
 androidforge session ensure --avd Pixel_9 --json`}</pre>
@@ -51,7 +54,7 @@ androidforge ui text "hello" --selector --class android.widget.EditText`}</pre>
       <section id="sessions" class="scroll-mt-28 space-y-4">
         <h2>Sessions &amp; runs</h2>
         <p>A <strong>session</strong> binds an owner and project to one device — emulator or attached hardware — with a device lock, heartbeat, and crash-safe supervision. Sessions survive CLI invocations, so agents and humans can share one emulator safely.</p>
-        <table>
+        <div class="overflow-x-auto rounded-xl border border-white/8"><table>
           <thead><tr><th>Command</th><th>What it does</th></tr></thead>
           <tbody>
             <tr><td><code>session ensure</code></td><td>Reuse a ready session or launch once (--avd or --serial, never both)</td></tr>
@@ -60,7 +63,7 @@ androidforge ui text "hello" --selector --class android.widget.EditText`}</pre>
             <tr><td><code>session stop / restart / release</code></td><td>Stop the emulator, restart in place, or release the lock</td></tr>
             <tr><td><code>session gc --reclaim [--stop]</code></td><td>Reap stale sessions (preview with --dry-run first)</td></tr>
           </tbody>
-        </table>
+        </table></div>
         <p>Mutating commands record steps into <strong>runs</strong> — durable, queryable reports with artifacts. <code>--run &lt;id&gt;</code> joins an existing run; otherwise an implicit run is created. Background work goes through <code>job start</code> with persisted records, redacted logs, heartbeat reconciliation and two-phase cancellation.</p>
         <pre>{`androidforge job start --kind test -- androidforge agent test --apk app.apk --install
 androidforge job status <job-id>
@@ -70,7 +73,7 @@ androidforge report explain <run-id>`}</pre>
       <section id="ui" class="scroll-mt-28 space-y-4">
         <h2>UI automation</h2>
         <p>Selectors compose freely. String conditions accept exact values; ambiguous matches fail closed instead of guessing:</p>
-        <table>
+        <div class="overflow-x-auto rounded-xl border border-white/8"><table>
           <thead><tr><th>Condition</th><th>Matches</th></tr></thead>
           <tbody>
             <tr><td><code>--text / --text-contains</code></td><td>Node text (exact / substring)</td></tr>
@@ -81,7 +84,7 @@ androidforge report explain <run-id>`}</pre>
             <tr><td><code>--within / --above / --below / --left-of / --right-of</code></td><td>Relative to a uniquely-matched reference</td></tr>
             <tr><td><code>--clickable / --enabled / --focused / --scrollable / --checked / --visible</code></td><td>State flags</td></tr>
           </tbody>
-        </table>
+        </table></div>
         <p>Element references (<code>--ref</code>, <code>--expect-token</code>) are re-validated by full identity before every action — a moved or redesigned element refuses instead of tapping the wrong thing.</p>
         <h3>Occlusion &amp; passwords</h3>
         <p>Taps are occlusion-aware: if a later element covers the tap centre, the tap is refused and the covering element is reported (dismiss it, then retry). Password fields are masked in nodes, receipts and reports — including in a11y audits and typed-text results — and clearing a password field always over-deletes instead of trusting its masked empty text.</p>
@@ -142,7 +145,7 @@ androidforge agent matrix --avd Pixel_8 --avd Pixel_9 --apk app.apk`}</pre>
       <section id="safety" class="scroll-mt-28 space-y-4">
         <h2>Safety model</h2>
         <p>Physical devices are production. Consent is scoped per risk — granting one never grants another:</p>
-        <table>
+        <div class="overflow-x-auto rounded-xl border border-white/8"><table>
           <thead><tr><th>Flag</th><th>Covers</th></tr></thead>
           <tbody>
             <tr><td><code>--allow-physical-data</code></td><td>App-private data: push/pull, backup, clear, seed</td></tr>
@@ -152,7 +155,7 @@ androidforge agent matrix --avd Pixel_8 --avd Pixel_9 --apk app.apk`}</pre>
             <tr><td><code>--allow-physical-network</code></td><td>Airplane, proxy, network profiles</td></tr>
             <tr><td><code>--allow-physical-mutation</code></td><td>Master switch for all scopes</td></tr>
           </tbody>
-        </table>
+        </table></div>
         <ul class="list-disc pl-5 space-y-2">
           <li><strong>Dry-run first</strong> — previews never dispatch, including device mutators like clock and clipboard.</li>
           <li><strong>Redaction by default</strong> — tokens, passwords, pairing codes, auth headers, serials and host paths are scrubbed from envelopes, receipts and exports.</li>

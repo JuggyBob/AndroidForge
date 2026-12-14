@@ -29,7 +29,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
           <a href={`${releaseBase}/androidforge-windows-x86_64-setup.exe`} class="rounded-full bg-ember px-6 py-3 font-semibold text-ink hover:bg-ember-soft transition-colors">Download for Windows</a>
           <a href={`${base}docs/`} class="rounded-full border border-white/15 px-6 py-3 font-medium hover:bg-white/5 hover:border-white/30 transition">Read the docs</a>
         </div>
-        <div class="mt-10 grid grid-cols-4 gap-4 max-w-lg">
+        <div class="mt-10 grid grid-cols-2 sm:grid-cols-4 gap-4 max-w-lg">
           {[['248','commands'],['249','MCP tools'],['41','schemas'],['5','apps shipped']].map(([n,l]) => (
             <div>
               <p class="font-mono text-2xl sm:text-3xl text-cream">{n}</p>
