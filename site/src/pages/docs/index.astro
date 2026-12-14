@@ -14,7 +14,7 @@ const toc = [
 ---
 <Base title="Documentation">
   <div class="mx-auto max-w-7xl px-5 sm:px-8 pt-32 pb-10 grid gap-12 lg:grid-cols-[240px_1fr]">
-    <nav class="lg:hidden flex gap-2 overflow-x-auto pb-1 -mx-5 px-5" aria-label="Documentation sections">
+    <nav class="lg:hidden flex gap-2 overflow-x-auto pb-2 px-1" aria-label="Documentation sections">
       {toc.map(([id, label]) => (<a href={'#' + id} class="shrink-0 rounded-full border border-white/12 bg-white/[0.03] px-3.5 py-1.5 text-sm text-fog hover:text-cream whitespace-nowrap">{label}</a>))}
     </nav>
     <aside class="hidden lg:block">
@@ -24,7 +24,7 @@ const toc = [
         <a href="https://github.com/JuggyBob/AndroidForge" target="_blank" rel="noopener" class="block rounded-r-md px-3 py-1.5 text-fog hover:text-cream spy-link">GitHub repo ↗</a>
       </nav>
     </aside>
-    <article class="docs-body max-w-3xl space-y-20 [&_section]:space-y-4">
+    <article class="docs-body max-w-3xl min-w-0 space-y-20 [&_section]:space-y-4">
       <header class="space-y-4">
         <p class="font-mono text-xs tracking-[0.25em] uppercase text-ember">Documentation</p>
         <h1 class="text-4xl sm:text-5xl font-semibold tracking-tight text-cream">Getting started with AndroidForge</h1>

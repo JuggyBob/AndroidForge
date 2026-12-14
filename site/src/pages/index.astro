@@ -98,30 +98,30 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
   </section>
 
   <section id="install" class="scroll-mt-28 mx-auto max-w-7xl px-5 sm:px-8 pt-20">
-    <div class="glass rounded-3xl p-8 sm:p-12 relative overflow-hidden" data-reveal>
+    <div class="glass rounded-3xl p-5 sm:p-12 relative overflow-hidden" data-reveal>
       <div class="absolute -top-24 right-0 h-64 w-64 rounded-full bg-ember/15 blur-[100px] pointer-events-none"></div>
       <h2 class="text-3xl sm:text-4xl font-semibold tracking-tight">Forge your first session</h2>
       <p class="mt-3 text-fog max-w-xl">Grab the Windows installer, use Scoop, or build from crates.io — then connect your agent over MCP.</p>
       <div class="mt-8 grid gap-4 md:grid-cols-3 items-stretch">
-        <div class="glass pop-card rounded-xl p-5 flex flex-col">
+        <div class="glass pop-card rounded-xl p-5 flex flex-col min-w-0">
           <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Windows installer</p>
           <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Latest release, always. SHA-256 verified against SHA256SUMS.txt on the release page.</p>
           <a href={`${releaseBase}/androidforge-windows-x86_64-setup.exe`} class="mt-4 inline-flex w-fit rounded-full bg-ember px-4 py-2 text-sm font-semibold text-ink hover:bg-ember-soft transition-colors">Download setup.exe</a>
         </div>
-        <div class="glass pop-card rounded-xl p-5 flex flex-col">
+        <div class="glass pop-card rounded-xl p-5 flex flex-col min-w-0">
           <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Scoop</p>
           <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Manifest ships in this repo. Updates flow through your usual <span class="font-mono text-cream/80">scoop update</span>.</p>
-          <div class="mt-4 flex items-center justify-between gap-3 rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
+          <div class="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
             <code class="font-mono text-sm text-cream/90 truncate min-w-0">scoop install androidforge</code>
-            <button data-copy="scoop install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
+            <button data-copy="scoop install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0 self-end sm:self-center">copy</button>
           </div>
         </div>
-        <div class="glass pop-card rounded-xl p-5 flex flex-col">
+        <div class="glass pop-card rounded-xl p-5 flex flex-col min-w-0">
           <p class="font-mono text-[11px] uppercase tracking-widest text-fog">Cargo</p>
           <p class="mt-2 text-sm text-fog leading-relaxed flex-1">Builds the same binaries from crates.io — <span class="font-mono text-cream/80">androidforge</span> plus the embeddable <span class="font-mono text-cream/80">androidforge-*</span> crates.</p>
-          <div class="mt-4 flex items-center justify-between gap-3 rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
+          <div class="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-lg bg-white/[0.04] border border-white/10 px-3 py-2">
             <code class="font-mono text-sm text-cream/90 truncate min-w-0">cargo install androidforge</code>
-            <button data-copy="cargo install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0">copy</button>
+            <button data-copy="cargo install androidforge" class="font-mono text-xs text-fog hover:text-cream border border-white/10 rounded-md px-2 py-1 shrink-0 self-end sm:self-center">copy</button>
           </div>
         </div>
       </div>

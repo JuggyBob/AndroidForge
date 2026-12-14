@@ -99,6 +99,11 @@ html { scrollbar-width: thin; scrollbar-color: #4a3423 #09090b; }
 .callout p { color: #e8ddcf; }
 .spy-link { border-left: 2px solid transparent; transition: color .25s, border-color .25s, background .25s; }
 .spy-link.spy-active { color: #ffb25e; border-left-color: #ff6a2b; background: rgba(255,106,43,0.07); }
+@media (max-width: 639px) {
+  .docs-body td:first-child { white-space: normal; word-break: break-word; }
+  .docs-body table { font-size: 0.82rem; }
+  .docs-body pre { font-size: 0.8rem; }
+}
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   [data-reveal] { opacity: 1; transform: none; transition: none; }
