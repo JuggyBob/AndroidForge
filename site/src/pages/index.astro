@@ -3,6 +3,8 @@ import Base from '../layouts/Base.astro';
 import TerminalHero from '../components/TerminalHero';
 import AppShowcase from '../components/AppShowcase.astro';
 import { apps } from '../data/apps';
+import { releaseTag } from '../data/release';
+const versionPill = releaseTag ? `${releaseTag} · 248 commands · 249 MCP tools` : '248 commands · 249 MCP tools';
 const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL : `${import.meta.env.BASE_URL}/`;
 const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/download';
 ---
@@ -20,7 +22,7 @@ const releaseBase = 'https://github.com/JuggyBob/AndroidForge/releases/latest/do
             <span class="h-1.5 w-1.5 rounded-full bg-accent"></span> Built in Rust
           </p>
           <p class="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 font-mono text-xs text-fog">
-            <span class="h-1.5 w-1.5 rounded-full bg-accent"></span> v1.3.0 · 248 commands · 249 MCP tools
+            <span class="h-1.5 w-1.5 rounded-full bg-accent"></span> {versionPill}
           </p>
         </div>
         <h1 class="mt-6 text-[2.55rem] sm:text-6xl xl:text-7xl font-semibold tracking-tight leading-[1.05] sm:leading-[1.02]">

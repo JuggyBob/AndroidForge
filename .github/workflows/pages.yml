@@ -7,6 +7,8 @@ on:
       - "site/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
+  schedule:
+    - cron: '41 5 * * *'
 
 permissions:
   contents: read
@@ -29,6 +31,8 @@ jobs:
           cache-dependency-path: site/package-lock.json
       - name: Build site
         working-directory: site
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           npm ci
           npm run build

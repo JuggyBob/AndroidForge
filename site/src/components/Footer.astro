@@ -1,4 +1,5 @@
 ---
+import { releaseUrl } from '../data/release';
 const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL : `${import.meta.env.BASE_URL}/`;
 ---
 <footer class="relative border-t border-white/5 mt-24 overflow-hidden">
@@ -35,7 +36,7 @@ const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL :
         <p class="font-mono text-[11px] tracking-[0.22em] uppercase text-accent-soft">Project</p>
         <ul class="mt-4 space-y-2.5 text-fog">
           <li><a class="hover:text-accent-soft transition" href="https://github.com/JuggyBob/AndroidForge" target="_blank" rel="noopener">GitHub</a></li>
-          <li><a class="hover:text-accent-soft transition" href="https://github.com/JuggyBob/AndroidForge/releases/tag/v1.3.0" target="_blank" rel="noopener">Releases</a></li>
+          <li><a class="hover:text-accent-soft transition" href={releaseUrl} target="_blank" rel="noopener">Releases</a></li>
           <li><a class="hover:text-accent-soft transition" href="https://crates.io/crates/androidforge" target="_blank" rel="noopener">crates.io</a></li>
         </ul>
       </nav>

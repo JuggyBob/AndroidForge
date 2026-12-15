@@ -1,5 +1,7 @@
 ---
 import Base from '../../layouts/Base.astro';
+import { releaseVersion } from '../../data/release';
+const installLine = releaseVersion ? `all serving the same ${releaseVersion} binaries:` : 'all serving the same binaries:';
 const toc = [
   ['getting-started', 'Getting started'],
   ['sessions', 'Sessions & runs'],
@@ -33,7 +35,7 @@ const toc = [
 
       <section id="getting-started" class="scroll-mt-28 space-y-4">
         <h2>Install &amp; first session</h2>
-        <p>Three ways to install, all serving the same 1.3.0 binaries:</p>
+        <p>Three ways to install, {installLine}</p>
         <div class="overflow-x-auto rounded-xl border border-white/8"><table>
           <thead><tr><th>Method</th><th>Command / source</th><th>Notes</th></tr></thead>
           <tbody>
