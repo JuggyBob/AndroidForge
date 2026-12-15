@@ -2,6 +2,7 @@
 import '../styles/global.css';
 import Nav from '../components/Nav.astro';
 import Footer from '../components/Footer.astro';
+import { releaseTag, releaseVersion } from '../data/release';
 interface Props { title: string; description?: string; }
 const { title, description = 'AndroidForge — built in Rust: a native CLI and desktop cockpit for Android test automation for developers and AI agents. 248 commands, 249 MCP tools, one static binary.' } = Astro.props;
 const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL : `${import.meta.env.BASE_URL}/`;
@@ -86,6 +87,23 @@ const base = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL :
           spyLinks.forEach(l => { const s = document.getElementById(l.getAttribute('data-spy-link')); if (s) spy.observe(s); });
         }
       })();
+    </script>
+    <script is:inline define:vars={{ REPO: 'JuggyBob/AndroidForge', BUILD_TAG: releaseTag, BUILD_VERSION: releaseVersion }}>
+      (async () => { try {
+        const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json' } });
+        if (!res.ok) return; const rel = await res.json(); const tag = rel.tag_name; if (!tag) return;
+        const ver = tag.replace(/^v/, '');
+        const swap = (el) => { if (!el) return; el.childNodes.forEach(n => { if (n.nodeType !== 3) return; const t = n.textContent; if (BUILD_TAG && t.includes(BUILD_TAG)) n.textContent = t.split(BUILD_TAG).join(tag); else if (BUILD_VERSION && t.includes(BUILD_VERSION)) n.textContent = t.split(BUILD_VERSION).join(ver); }); };
+        document.querySelectorAll('a[href]').forEach(a => {
+          const h = a.getAttribute('href') || '';
+          if (h.includes('/releases/download/') || h.includes('/releases/latest/download/')) { const f = h.split('/').pop(); const assets = rel.assets || []; const m = assets.find(x => x.name === f) || assets.find(x => x.name.toLowerCase().endsWith('-setup.exe')) || assets.find(x => x.name.toLowerCase().endsWith('.exe')); if (m) a.setAttribute('href', m.browser_download_url); }
+          else if (h.includes('/releases/tag/') && BUILD_TAG) a.setAttribute('href', h.split(BUILD_TAG).join(tag));
+          swap(a);
+        });
+        document.querySelectorAll('[data-release-version]').forEach(swap);
+        document.querySelectorAll('button, [class*="eyebrow"], [class*="pill"], [class*="badge"], [class*="chip"]').forEach(el => { if (!el.closest('[id^="app-"]')) swap(el); });
+        document.querySelectorAll('h1,h2,h3').forEach(h => { if (/^Get\b/.test(h.textContent.trim())) swap(h); });
+      } catch (e) {} })();
     </script>
   </body>
 </html>
