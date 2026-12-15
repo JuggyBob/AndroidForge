@@ -26,9 +26,9 @@ const toc = [
     </aside>
     <article class="docs-body max-w-3xl min-w-0 space-y-20 [&_section]:space-y-4">
       <header class="space-y-4">
-        <p class="font-mono text-xs tracking-[0.25em] uppercase text-ember">Documentation</p>
+        <p class="font-mono text-xs tracking-[0.25em] uppercase text-accent">Documentation</p>
         <h1 class="text-4xl sm:text-5xl font-semibold tracking-tight text-cream">Getting started with AndroidForge</h1>
-        <p>Everything below works identically from the CLI and from the MCP server — pick whichever your workflow prefers. One static Rust binary: no runtime, no dependencies to babysit.</p>
+        <p>Everything below works identically from the CLI and from the MCP server — pick whichever your workflow prefers. Built in Rust: one static Rust binary with a native CLI + desktop cockpit — no runtime, no dependencies to babysit.</p>
       </header>
 
       <section id="getting-started" class="scroll-mt-28 space-y-4">
@@ -37,7 +37,7 @@ const toc = [
         <div class="overflow-x-auto rounded-xl border border-white/8"><table>
           <thead><tr><th>Method</th><th>Command / source</th><th>Notes</th></tr></thead>
           <tbody>
-            <tr><td>Windows installer</td><td>setup.exe from the <a class="text-ember-soft hover:text-ember" href="https://github.com/JuggyBob/AndroidForge/releases/latest" target="_blank" rel="noopener">latest release</a></td><td>CLI + desktop app, Start-menu shortcuts, SHA-256 verified in CI</td></tr>
+            <tr><td>Windows installer</td><td>setup.exe from the <a class="text-accent-soft hover:text-accent" href="https://github.com/JuggyBob/AndroidForge/releases/latest" target="_blank" rel="noopener">latest release</a></td><td>Native Rust CLI + desktop cockpit, Start-menu shortcuts, SHA-256 verified in CI</td></tr>
             <tr><td>Scoop</td><td><code>scoop install androidforge</code></td><td>Manifest ships in this repo under <code>packaging/scoop</code></td></tr>
             <tr><td>Cargo</td><td><code>cargo install androidforge</code></td><td>Also publishes the embeddable <code>androidforge-*</code> crates</td></tr>
           </tbody>
@@ -45,7 +45,7 @@ const toc = [
         <p>Verify the toolchain, then acquire a session. <code>ensure</code> is idempotent — it reuses a ready session or launches the AVD exactly once:</p>
         <pre>{`androidforge doctor
 androidforge session ensure --avd Pixel_9 --json`}</pre>
-        <div class="callout"><p><strong>New here?</strong> Run the three-line loop below in a terminal, then wire your coding agent over MCP (see <a href="#mcp" class="text-ember-soft">MCP &amp; agents</a>) and let it drive.</p></div>
+        <div class="callout"><p><strong>New here?</strong> Run the three-line loop below in a terminal, then wire your coding agent over MCP (see <a href="#mcp" class="text-accent-soft">MCP &amp; agents</a>) and let it drive.</p></div>
         <pre>{`androidforge ui observe --json
 androidforge ui tap --text "Continue"
 androidforge ui text "hello" --selector --class android.widget.EditText`}</pre>

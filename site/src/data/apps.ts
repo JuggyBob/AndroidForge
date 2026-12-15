@@ -16,7 +16,7 @@ export const apps: ForgeApp[] = [
     tagline: 'A local-first strength and calisthenics trainer for Android.',
     description: 'Plan and log training in one place: a 1,334-movement exercise library, reusable routines on a weekly schedule, a focused workout interface with warm-up sets, drop sets and supersets, RIR/RPE effort tracking, PDF/CSV/Excel export, and progress analytics. No account, no tracking, no server-side copy of your training data.',
     repoUrl: 'https://github.com/JuggyBob/IronPulse',
-    accent: '#ff6a2b',
+    accent: '#22c55e',
     screenshots: ['shot-home-dashboard.png', 'shot-plan-schedules.png', 'shot-workout-active.png'],
     forgeUsage: [
       'Example adapter and smoke fixture shipped in the AndroidForge repo',
@@ -66,7 +66,7 @@ export const apps: ForgeApp[] = [
     slug: 'voltlab',
     name: 'VoltLab',
     tagline: 'Native Android electronics laboratory, circuit simulator and learning studio.',
-    description: 'Design schematics on a touch CAD grid and solve them instantly with a native Modified Nodal Analysis engine, probe virtual benchtop instruments, and study through 50 guided lessons and 24 troubleshooting labs. 100% offline-ready, in Kotlin and Jetpack Compose.',
+    description: 'Design schematics on a touch CAD grid and solve them instantly with a native Modified Nodal Analysis engine, probe virtual benchtop instruments, and study through 50 guided lessons and 24 troubleshooting labs. 100% offline-ready for Android devices.',
     repoUrl: 'https://github.com/JuggyBob/VoltLab',
     accent: '#ffc53d',
     screenshots: ['shot-workbench.png', 'shot-circuit-editor.png', 'shot-oscilloscope.png'],
